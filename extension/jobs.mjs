@@ -48,7 +48,7 @@ A developer clicked away GitHub notifications they do not care about ("skipped")
 - A rule must not match anything in "kept" or "waiting".
 - Do not repeat a rule in "rules".
 - Each: {"name": at most ${LIMITS.ruleName} characters, "action": "done" or "unsubscribe", "when": {...}}.
-- when: all conditions must match. Fields: repo (owner/name), type, reason, title, author, label, state. Values: text or a list. * is a wildcard.
+- when: all conditions must match. Fields: repo (owner/name), type, reason, title, author, label, state, origin (the repo or package an update PR brings in). Values: text or a list. * is a wildcard.
 - "unsubscribe" when later updates on the same thing are useless too. Otherwise "done".
 - If there is no real pattern, return an empty list.
 Format: <result>{"rules": [...]}</result>

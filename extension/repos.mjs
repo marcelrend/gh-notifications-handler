@@ -33,11 +33,21 @@ export class Repos {
     this.work = work;
   }
 
+  async load() {
+    if (this.index) return;
+    this.index = new Map();
+    for (const root of this.roots) await this.scan(root, DEPTH);
+  }
+
+  // "owner/repo" of every clone from this host.
+  async names() {
+    await this.load();
+    const start = `${this.host}/`.toLowerCase();
+    return [...this.index.keys()].filter((n) => n.startsWith(start)).map((n) => n.slice(start.length));
+  }
+
   async find(repo) {
-    if (!this.index) {
-      this.index = new Map();
-      for (const root of this.roots) await this.scan(root, DEPTH);
-    }
+    await this.load();
     return this.index.get(`${this.host}/${repo}`.toLowerCase()) ?? null;
   }
 

@@ -1,7 +1,7 @@
 // Pure functions: rule matching, protection and ranking. No network, no AI.
 
 export const ACTIONS = ["done", "unsubscribe", "fyi", "important"];
-export const FIELDS = ["repo", "type", "reason", "title", "author", "label", "state"];
+export const FIELDS = ["repo", "type", "reason", "title", "author", "label", "state", "origin"];
 export const BUCKETS = ["waiting", "mine", "rest", "hidden"];
 
 const list = (value) => (Array.isArray(value) ? value : [value]);
@@ -53,11 +53,19 @@ const isCode = (item) => item.type === "PullRequest" || item.type === "Issue";
 export const needsFix = (item) =>
   item.ci === "failed" || item.reviewDecision === "CHANGES_REQUESTED" || item.mergeable === "CONFLICTING";
 
+export const byBot = (item) => item.authorBot ?? /\[bot\]$|-bot$/i.test(item.author ?? "");
+// A bot's update PR that only names you in its changelog. Nobody waits for you there.
+const automatic = (item) => Boolean(item.bump && item.detailsOk && byBot(item) && !item.called);
+// You said yourself, with a button, that you do not want updates that come from this origin.
+const muted = (item, rule) => Boolean(rule?.mute && rule.when.origin && item.origin && item.bump && item.detailsOk && !item.called
+  && (byBot(item) || list(rule.when.author ?? []).some((a) => a.toLowerCase() === item.author?.toLowerCase())));
+
 // Reasons an item may never be cleared by a rule or by AI. Only you can.
-export function protection(item) {
-  if (item.review === "direct" && open(item)) return "your review is requested";
+export function protection(item, rule = null) {
+  const mute = muted(item, rule);
+  if (item.review === "direct" && open(item) && !(mute && byBot(item) && item.askedByBot)) return "your review is requested";
   if (item.mine && open(item)) return "it is your open PR";
-  if (item.mentioned || item.reason === "mention") return "you were mentioned";
+  if ((item.mentioned || item.reason === "mention") && !mute && !automatic(item)) return "you were mentioned";
   if (item.replied) return "someone replied to you";
   if (item.reason === "assign" && item.state !== "closed" && item.state !== "merged") return "it is assigned to you";
   if (item.reason === "approval_requested") return "a deployment waits for your approval";
@@ -68,10 +76,11 @@ export function protection(item) {
 
 // Softer check for rules: a person wrote something, or the details are unknown.
 function ruleBlock(rule, item) {
-  const hard = protection(item);
+  const hard = protection(item, rule);
   if (hard) return hard;
-  if (!isCode(item) || rule.evenIfHumansComment) return null;
+  if (!isCode(item)) return null;
   if (!item.detailsOk) return "its details could not be loaded";
+  if (rule.evenIfHumansComment) return item.reason === "author" && humanText(item) ? "someone replied on something you opened" : null;
   return item.changes.some((c) => c.human && c.text) ? "a person commented since you last looked" : null;
 }
 
@@ -124,7 +133,7 @@ function rank(item, now) {
   if (item.replied && !(guard === "you were mentioned" && fresh)) return at("waiting", 70, "Reply to your comment", "answer");
   if (guard === "a deployment waits for your approval") return at("waiting", 95, "Deployment needs your approval", "approve");
   if (guard === "it is a security alert") return at("waiting", 75, "Security alert");
-  if (guard === "you were mentioned") return fresh ? at("waiting", 80, "You were mentioned", "answer") : at("rest", 45, "You were mentioned");
+  if (guard === "you were mentioned") return fresh ? at("waiting", 80, "You were mentioned", item.bump && !item.called ? "look" : "answer") : at("rest", 45, "You were mentioned");
   if (guard === "it is assigned to you") return fresh ? at("waiting", 65, "Assigned to you") : at("rest", 40, "Assigned to you");
   if (guard) return at("rest", 35, "Invitation");
   // Someone replied on something you opened, so they probably wait for your answer.
@@ -146,14 +155,28 @@ export function person(item, me) {
   return { name: said?.who ?? item.author, since: said?.at ?? item.updatedAt };
 }
 
+const STUCK_DAYS = 3;
+
+// Why an open PR of the update bot does not get in by itself. Null: give it time.
+export function stuck(pr, now = Date.now()) {
+  if (pr.draft) return null;
+  if (pr.mergeable === "CONFLICTING") return "conflict";
+  if (pr.ci === "failed") return "failed";
+  if (pr.reviewDecision === "CHANGES_REQUESTED") return "changes";
+  if (pr.ci === "pending" && pr.pushedAt && days(pr.pushedAt, now) >= 1) return "hanging";
+  if (days(pr.createdAt, now) < STUCK_DAYS) return null;
+  return pr.reviewDecision === "REVIEW_REQUIRED" ? "review" : "old";
+}
+
 const FOLDED = { Release: "Releases", CheckSuite: "Workflow runs", WorkflowRun: "Workflow runs", Discussion: "Discussions" };
 
 // Piles for the rest, so many similar things become one thing to click away.
 export function groupOf(item) {
+  if (item.origin) return { id: `origin ${item.origin}`, icon: "plug", name: `${item.origin.split("/").at(-1)} updates` };
   if (FOLDED[item.type]) return { id: `type ${item.type}`, icon: item.type === "Release" ? "tag" : "gear", name: FOLDED[item.type] };
   const label = item.labels?.[0];
   if (label) return { id: `label ${label}`, icon: /deploy|release/i.test(label) ? "rocket" : "ticket", name: label.replaceAll("-", " ") };
-  if (/\[bot\]$|-bot$/i.test(item.author ?? "")) return { id: `author ${item.author}`, icon: "gear", name: item.author.replace(/\[bot\]$/, "") };
+  if (byBot(item) && item.author) return { id: `author ${item.author}`, icon: "gear", name: item.author.replace(/\[bot\]$/, "") };
   if (item.state === "merged") return { id: "merged", icon: "merge", name: "Merged" };
   return { id: `repo ${item.repo}`, icon: "bubble", name: item.repo.split("/")[1] };
 }
@@ -177,6 +200,7 @@ export function candidates(item) {
   const pattern = titlePattern(item.title);
   const solid = pattern.replaceAll("*", "").trim().length >= 6;
   const add = (label, when) => out.push({ label, when });
+  if (item.origin) add(`Updates from ${item.origin.split("/").at(-1)} in any repo`, { origin: item.origin });
   if (solid) add(`Titles like "${pattern}" in ${short}`, { repo: item.repo, title: pattern });
   // The same message in many repos often differs only by the repo name.
   const wide = pattern.toLowerCase().split(short.toLowerCase()).reduce(
@@ -189,7 +213,7 @@ export function candidates(item) {
   if (wide.replaceAll("*", "").trim().length >= 6) {
     add(`Titles like "${wide}" in any ${org} repo`, { repo: `${org}/*`, title: wide });
   }
-  if (/\[bot\]$|-bot$/i.test(item.author ?? "")) {
+  if (byBot(item) && item.author) {
     add(`Anything by ${item.author} in any ${org} repo`, { repo: `${org}/*`, author: item.author });
   }
   for (const label of (item.labels ?? []).slice(0, 3)) {
@@ -203,12 +227,32 @@ export function candidates(item) {
   return out.filter((c, i) => out.findIndex((o) => JSON.stringify(o.when) === JSON.stringify(c.when)) === i);
 }
 
+// The "Not interested in" buttons. Only those that would really clear this item.
+export function mutes(item) {
+  const out = [];
+  const add = (id, label, rule) => {
+    const full = { name: `No ${label}`, action: "done", evenIfHumansComment: false, ...rule };
+    if (classify(item, [full]).bucket === "hidden") out.push({ id, label, rule: full });
+  };
+  const short = item.repo.split("/")[1];
+  if (item.origin) {
+    // An author that is not a bot could be a person, so then only updates by that author count.
+    const by = byBot(item) || !item.author ? {} : { author: item.author };
+    add("origin", `${item.origin.split("/").at(-1)} updates`, { when: { origin: item.origin, ...by }, mute: true, evenIfHumansComment: true });
+  } else if (item.bump) {
+    const wide = candidates(item).find((c) => c.when.title && c.when.repo.endsWith("/*"));
+    if (wide) add("title", "titles like this", { when: wide.when });
+  }
+  add("repo", `all of ${short}`, { when: { repo: item.repo }, evenIfHumansComment: true });
+  return out;
+}
+
 // Finds things you keep clearing by hand. Opening one counts as interest.
 export function suggestions(log, rules, dismissed = [], minimum = 3) {
   const groups = new Map();
   for (const entry of log) {
     if (entry.by !== "you" || entry.restored || !entry.item) continue;
-    for (const c of candidates(entry.item).filter((c) => c.when.title || c.when.reason || c.when.label)) {
+    for (const c of candidates(entry.item).filter((c) => c.when.title || c.when.reason || c.when.label || c.when.origin)) {
       const id = JSON.stringify(c.when);
       const group = groups.get(id) ?? { id, ...c, done: 0, unsubscribe: 0, opened: 0, keys: new Set() };
       group[entry.action] += 1;

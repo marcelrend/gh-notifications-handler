@@ -21,6 +21,13 @@ export class FakeGitHub {
     this.nodes = new Map();
     this.threads = new Map();
     this.mineList = [];
+    this.updates = [
+      ["Update dependency left-pad to v2", 30, { ci: "failed" }], ["Update node to v24", 200, { ci: "failed" }], ["Update eslint to v10", 400, { mergeable: "CONFLICTING" }],
+      ["Update postgres to v18", 150, { reviewDecision: "REVIEW_REQUIRED" }], ["Update tiny-lib to v1.2", 2, {}],
+    ].map(([title, hours, over], n) => ({
+      key: `acme/shop#${700 + n}`, repo: "acme/shop", number: 700 + n, title, url: `https://github.example.com/acme/shop/pull/${700 + n}`, draft: false, createdAt: ago(hours),
+      pushedAt: ago(hours), ci: "passed", mergeable: "MERGEABLE", reviewDecision: "APPROVED", ...over,
+    }));
     this.reviewList = [];
     let id = 1000;
 
@@ -34,9 +41,13 @@ export class FakeGitHub {
         reviewRequests: { nodes: (o.asked ?? []).map(([login]) => ({ requestedReviewer: { __typename: "User", login } })) },
         asked: { nodes: (o.asked ?? []).map(([login, h]) => asked(login, h)) },
         comments: { nodes: (o.events ?? []).filter((e) => e.__typename === "IssueComment") },
-        reviewThreads: { nodes: (o.talks ?? []).map((nodes) => ({ isResolved: false, comments: { nodes } })) },
+        reviewThreads: { nodes: [
+          ...(o.talks ?? []).map((nodes) => ({ isResolved: false, comments: { nodes } })),
+          ...(o.ai ?? []).map((isResolved) => ({ isResolved, comments: { nodes: [comment("checker[bot]", o.hours, "Possible null here.")] } })),
+        ] },
+        early: { nodes: o.ai ? [comment("checker[bot]", o.hours, "Review done.")] : [] },
         commits: { nodes: [{ commit: { statusCheckRollup: o.ci ? { state: o.ci } : null } }] },
-        tl: { nodes: o.events ?? [] }, body: o.body, files: o.files,
+        tl: { nodes: o.events ?? [] }, body: o.body, headRefName: o.branch, files: o.files,
       });
       if (o.reason) this.notify(repo, number, type, o.title, o.reason, ago(o.hours), o.seen ? ago(o.seen) : null, ++id);
       if (o.mine) this.mineList.push({ repo, number });
@@ -44,7 +55,7 @@ export class FakeGitHub {
     };
 
     add("acme/payments", 412, "PullRequest", {
-      title: "Retry failed webhooks with backoff", author: "sam", hours: 3, seen: 50, reason: "review_requested", review: "direct",
+      title: "Retry failed webhooks with backoff", author: "sam", ai: [true, false], hours: 3, seen: 50, reason: "review_requested", review: "direct",
       ci: "SUCCESS", asked: [["you", 52]], decision: "REVIEW_REQUIRED",
       events: [commit(6, "Cap retries at five"), commit(5, "Add jitter"), comment("sam", 3, "Fixed, retries are now capped at five. Ready for another look.")],
       body: [
@@ -65,11 +76,11 @@ export class FakeGitHub {
       ],
     });
     add("acme/api", 88, "PullRequest", {
-      title: "Add rate limits to search", author: "you", hours: 5, seen: 30, reason: "author", mine: true, ci: "FAILURE", decision: "CHANGES_REQUESTED",
+      title: "Add rate limits to search", author: "you", ai: [true, false, false], hours: 5, seen: 30, reason: "author", mine: true, ci: "FAILURE", decision: "CHANGES_REQUESTED",
       events: [review("alex", 5, "CHANGES_REQUESTED", "The limit should be per tenant.", ["Use the tenant id here", "Same here"])],
     });
-    add("acme/web", 301, "PullRequest", { title: "New empty state for reports", author: "you", hours: 96, mine: true, ci: "SUCCESS", decision: "REVIEW_REQUIRED", asked: [["alex", 97]] });
-    add("acme/api", 91, "PullRequest", { title: "Remove unused feature flag", author: "you", hours: 20, mine: true, ci: "SUCCESS", decision: "APPROVED" });
+    add("acme/web", 301, "PullRequest", { title: "New empty state for reports", author: "you", ai: [true, true], hours: 96, mine: true, ci: "SUCCESS", decision: "REVIEW_REQUIRED", asked: [["alex", 97]] });
+    add("acme/api", 91, "PullRequest", { title: "Remove unused feature flag", author: "you", ai: [], hours: 20, mine: true, ci: "SUCCESS", decision: "APPROVED" });
     add("acme/web", 310, "PullRequest", { title: "Try a smaller bundle", author: "you", hours: 30, mine: true, draft: true, ci: "PENDING" });
     add("acme/docs", 57, "Issue", {
       title: "Which regions do we support?", author: "kim", hours: 8, seen: 40, reason: "mention",
@@ -105,6 +116,13 @@ export class FakeGitHub {
         labels: ["deploy"], events: [event("MergedEvent", "deployer[bot]", hours)],
       });
     }
+    // You changed ui-kit, and every repo that uses it gets an update with your name in the changelog.
+    for (const [number, repo, hours, author] of [[510, "shop", 6, "bumper[bot]"], [340, "billing", 6, "bumper[bot]"], [151, "mobile", 1, "svc-updates"]]) {
+      add(`acme/${repo}`, number, "PullRequest", {
+        title: "Bump ui-kit from 4.1.0 to 4.2.0", author, hours, reason: "mention", ci: "SUCCESS", branch: "bump/ui-kit", events: [commit(hours, "Bump ui-kit")],
+        body: "Bumps [ui-kit](https://github.example.com/acme/ui-kit).\n- New empty state by @you in https://github.example.com/acme/ui-kit/pull/77",
+      });
+    }
     this.notify("acme/shop", null, "CheckSuite", "Deploy workflow run succeeded for main branch", "ci_activity", ago(7), null, ++id);
     this.notify("acme/design-kit", null, "Release", "design-kit 8.2.0", "subscribed", ago(22), null, ++id);
   }
@@ -129,10 +147,12 @@ export class FakeGitHub {
       if (!node) continue;
       const after = ref.since ? Date.parse(ref.since) : 0;
       const tl = node.tl.nodes.filter((e) => Date.parse(e.createdAt ?? e.commit.committedDate) > after);
-      out.set(ref.key, detail({ ...node, tl: { nodes: tl } }, ref, "you"));
+      out.set(ref.key, detail({ ...node, tl: { nodes: tl } }, ref, "you", this));
     }
     return out;
   }
+
+  async openPrsBy() { return structuredClone(this.updates); }
 
   async thread(id) {
     const found = this.threads.get(id);

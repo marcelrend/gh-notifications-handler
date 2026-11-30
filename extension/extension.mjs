@@ -49,7 +49,7 @@ const RULE_SCHEMA = {
     when: {
       type: "object",
       description:
-        "All conditions must match. Values are text or a list of texts, `*` is a wildcard. Fields: repo (owner/name), type, reason, title, author, label, state.",
+        "All conditions must match. Values are text or a list of texts, `*` is a wildcard. Fields: repo (owner/name), type, reason, title, author, label, state, origin (the repo or package an update PR brings in).",
     },
     evenIfHumansComment: { type: "boolean", description: "Also clear when a person commented. Only when the user explicitly asks." },
   },

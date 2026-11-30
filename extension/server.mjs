@@ -24,6 +24,9 @@ export async function startServer({ engine, jobs = null, notifier = null, ask = 
       return result;
     },
     skip: ({ keys }) => engine.skip((Array.isArray(keys) ? keys : []).map(String)),
+    mute: ({ key, id }) => engine.mute(String(key), String(id)),
+    unmute: ({ ruleId, ids }) => engine.unmute(String(ruleId), (Array.isArray(ids) ? ids : []).slice(0, 100).map(String)),
+    ignoreStuck: ({ keys }) => engine.ignoreStuck((Array.isArray(keys) ? keys : []).map(String)),
     undo: async ({ ids }) => {
       for (const id of (Array.isArray(ids) ? ids : []).slice(0, 100)) await engine.restore(String(id));
     },

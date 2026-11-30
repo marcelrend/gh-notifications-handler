@@ -3,7 +3,8 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { FakeGitHub } from "./fake.mjs";
 import { GitHub, endpoints, findToken } from "./github.mjs";
-import { BUCKETS, candidates, classify, groupOf, lane, matches, person, protection, suggestions, validateRule, waitingOn } from "./rules.mjs";
+import { BUCKETS, candidates, classify, groupOf, lane, matches, mutes, person, protection, stuck, suggestions, validateRule, waitingOn } from "./rules.mjs";
+import { Repos } from "./repos.mjs";
 import { Store } from "./store.mjs";
 
 export const DEFAULT_SETTINGS = {
@@ -16,6 +17,9 @@ export const DEFAULT_SETTINGS = {
   aiModel: "", // empty: the default of the AI program
   repoRoots: "~/workspace", // folders with your clones
   desktopNotifications: true, // Linux only, when someone starts waiting for you
+  aiReviewer: "", // login of the bot that comments on PRs
+  updateBot: "", // login of the bot that opens update PRs
+  updateRepos: "", // where to look for them. Empty: the repos you cloned
   guidance: "", // plain words for the AI
   reviewPrompt:
     "Give me a short review brief. 1) What behaves differently for users or callers. 2) Why. " +
@@ -25,13 +29,17 @@ export const DEFAULT_SETTINGS = {
 
 const EMPTY = {
   items: {}, done: {}, dismissed: {}, seen: {}, opened: {}, log: [], proposals: [], ignoredSuggestions: [], lastRefresh: 0, error: null, viewer: null, learnedAt: null, notified: null,
+  stuck: [], stuckAt: 0, stuckFor: "", stuckError: null, ignoredStuck: {},
 };
 const KEEP_MS = 12 * 7 * 86_400_000;
+const STUCK_EVERY = 10 * 60_000;
+const MAX_STUCK_REPOS = 100;
+const DEMO_BOTS = { aiReviewer: "checker[bot]", updateBot: "renew[bot]", updateRepos: "acme/shop" };
 const CLEARING = ["done", "unsubscribe"];
 
 const keyOf = (n) => (n.number && (n.type === "PullRequest" || n.type === "Issue") ? `${n.repo}#${n.number}` : `thread:${n.thread.id}`);
 const later = (...dates) => dates.filter(Boolean).sort((a, b) => Date.parse(a) - Date.parse(b)).at(-1) ?? null;
-const brief = (i) => ({ repo: i.repo, type: i.type, reason: i.reason, title: i.title, author: i.author, labels: i.labels, state: i.state });
+const brief = (i) => ({ repo: i.repo, type: i.type, reason: i.reason, title: i.title, author: i.author, labels: i.labels, state: i.state, origin: i.origin ?? null, authorBot: i.authorBot, bump: i.bump });
 const blank = (key, repo, number, type) => ({
   key, repo, number, type, title: key, url: null, reason: null, updatedAt: null, thread: null, mine: false, review: null, labels: [],
   changes: [], reviewers: [], author: null, state: null, mentioned: false, replied: null, detailsOk: false, pinned: false,
@@ -57,11 +65,19 @@ export class Engine {
 
   // Each host has its own state, so pretend data never mixes with real data.
   async context() {
-    const settings = await this.settings();
+    const saved = await this.settings();
+    const settings = saved.host ? saved : { ...saved, ...Object.fromEntries(Object.entries(DEMO_BOTS).map(([n, v]) => [n, saved[n] || v])) };
     return { settings, store: new Store(path.join(this.root, settings.host || "demo")) };
   }
 
-  async client({ settings, store }) {
+  async client(ctx) {
+    const client = await this.findClient(ctx);
+    client.aiReviewer = ctx.settings.aiReviewer;
+    client.bots = [ctx.settings.aiReviewer, ctx.settings.updateBot].filter(Boolean);
+    return client;
+  }
+
+  async findClient({ settings, store }) {
     if (this.fixedClient) return this.fixedClient;
     const id = settings.host ? `${settings.host} ${settings.tokenVariable}` : "demo";
     if (this.cached?.id === id) return this.cached.client;
@@ -147,9 +163,45 @@ export class Engine {
       if (details) this.merge(state, inbox, mine, reviews, details);
     });
 
+    if (details) await this.findStuck(ctx, force);
     // Never clear anything based on a half-loaded inbox.
     const cleared = problem || !details ? [] : await this.runRules(ctx);
     return { cleared: cleared.length, error: problem };
+  }
+
+  // A side list, so a problem here never blocks the inbox.
+  async findStuck(ctx, force) {
+    const { settings, store } = ctx;
+    const before = await this.load(store);
+    const id = JSON.stringify([settings.updateBot, settings.updateRepos, settings.repoRoots]);
+    if (!force && before.stuckFor === id && Date.now() - before.stuckAt < STUCK_EVERY) return;
+    let found = [];
+    let problem = null;
+    try {
+      if (settings.updateBot) {
+        const listed = settings.updateRepos.split(/[\s,;]+/).filter(Boolean);
+        const repos = listed.length ? listed : await new Repos({ roots: settings.repoRoots, host: settings.host, work: "" }).names();
+        if (!repos.length) throw new Error("no repos. Set \"Repos to watch for it\" in Settings.");
+        found = await (await this.client(ctx)).openPrsBy(settings.updateBot, repos.slice(0, MAX_STUCK_REPOS));
+      }
+    } catch (error) {
+      problem = `Stuck updates: ${error.message}`;
+    }
+    await this.change(store, (s) => {
+      Object.assign(s, { stuckError: problem, stuckAt: Date.now(), stuckFor: id });
+      if (problem) return;
+      s.stuck = found;
+      const known = new Set(found.map((p) => p.key));
+      s.ignoredStuck = Object.fromEntries(Object.entries(s.ignoredStuck).filter(([key]) => known.has(key)));
+    });
+  }
+
+  // Hides it until it is stuck for another reason.
+  async ignoreStuck(keys) {
+    const { store } = await this.context();
+    await this.change(store, (s) => {
+      for (const p of s.stuck) if (keys.includes(p.key)) s.ignoredStuck[p.key] = stuck(p);
+    });
   }
 
   merge(state, inbox, mine, reviews, details) {
@@ -288,6 +340,26 @@ export class Engine {
     return { ok: done.length > 0, reason, ids: done.map((key) => log.find((e) => e.key === key && e.skip)?.id).filter(Boolean) };
   }
 
+  // A "Not interested in" button: makes a rule and applies it right away.
+  async mute(key, id) {
+    const ctx = await this.context();
+    const item = (await this.load(ctx.store)).items[key];
+    const choice = item && mutes(item).find((m) => m.id === id);
+    if (!choice) return { ok: false, reason: "That is no longer possible here." };
+    const same = (r) => r.auto && r.mute === choice.rule.mute && JSON.stringify(r.when) === JSON.stringify(choice.rule.when);
+    const start = new Date().toISOString();
+    const rule = (await this.rules()).find(same) ?? (await this.addRule({ ...choice.rule, auto: true }, "you", choice.rule.mute ? { mute: true } : {}));
+    const first = await this.act(key, "done", { by: "rule", rule });
+    await this.runRules(ctx);
+    const ids = (await this.load(ctx.store)).log.filter((e) => e.ruleId === rule.id && e.at >= start).map((e) => e.id);
+    return { ok: true, ruleId: rule.id, ids, label: choice.label, note: first.ok ? null : first.reason };
+  }
+
+  async unmute(ruleId, ids) {
+    await this.removeRule(ruleId);
+    for (const id of ids) await this.restore(id);
+  }
+
   matches(rule, item) {
     return matches(rule, item);
   }
@@ -393,9 +465,9 @@ export class Engine {
     });
   }
 
-  async addRule(input, createdBy = "you") {
+  async addRule(input, createdBy = "you", extra = {}) {
     const rule = validateRule(input);
-    const saved = { id: randomUUID(), ...rule, auto: input.auto === true, createdBy, createdAt: new Date().toISOString() };
+    const saved = { id: randomUUID(), ...rule, ...extra, auto: input.auto === true, createdBy, createdAt: new Date().toISOString() };
     await this.changeRules((rules) => {
       if (rules.length >= 200) throw new Error("There are already 200 rules.");
       rules.push(saved);
@@ -497,6 +569,8 @@ export class Engine {
         if (typeof value === "string" && value.length > 4000) throw new Error(`Setting "${name}" is too long.`);
         next[name] = value;
       }
+      const odd = (next.updateRepos ?? "").split(/[\s,;]+/).filter(Boolean).find((r) => !/^[\w.-]+\/[\w.-]+$/.test(r));
+      if (odd) throw new Error(`"${odd}" must look like owner/repo.`);
       if (next.host) endpoints(next.host);
       if (next.tokenVariable && !/^[A-Z_][A-Z0-9_]*$/.test(next.tokenVariable)) throw new Error("The token variable needs capitals, digits and underscores.");
       if (next.maxAutoPerRefresh !== undefined && !(next.maxAutoPerRefresh >= 0 && next.maxAutoPerRefresh <= 200)) throw new Error("The limit must be 0 to 200.");
@@ -519,6 +593,8 @@ export class Engine {
       // You put a personal review request aside, but that person still waits: it stays, faded, until something happens.
       const parked = item.review === "direct" && !item.thread && !item.pinned && dismissed === item.updatedAt;
       const verdict = classify(item, rules, now);
+      // Nothing left to clear, so it needs no place in the pile of your rules.
+      if (verdict.bucket === "hidden" && verdict.rule.auto && !item.thread && !item.pinned) continue;
       if (verdict.rule) counts[verdict.rule.id] = (counts[verdict.rule.id] ?? 0) + 1;
       const bucket = item.pinned && verdict.bucket === "hidden" ? "rest" : verdict.bucket;
       const card = cards[item.key];
@@ -529,6 +605,7 @@ export class Engine {
         hasThread: Boolean(item.thread), pinned: item.pinned, parked, mine: item.mine, review: item.review, protected: protection(item),
         why: verdict.why, score: verdict.score, ask: verdict.ask, rule: verdict.rule && { name: verdict.rule.name, action: verdict.rule.action },
         person: person(item, state.viewer), signal: signal(item, state.viewer), replied: item.replied ?? null, group: groupOf(item), candidates: candidates(item),
+        aiReview: item.aiReview ?? null, mutes: mutes(item).map(({ id, label }) => ({ id, label })),
         card: card && card.stamp === item.updatedAt ? card.card : null,
         ...(item.mine ? {
           lane: remarks?.remarks?.some((r) => !r.used) && remarks.stamp === item.updatedAt ? "act" : lane(item), waiting: waitingOn(item, now), reviewDecision: item.reviewDecision ?? null, mergeable: item.mergeable ?? null,
@@ -549,12 +626,14 @@ export class Engine {
       });
     }
     return {
-      demo: !settings.host, settings, ...out, proposals,
+      demo: !settings.host, settings: await this.settings(), ...out, proposals,
       rules: rules.map((r) => ({ ...r, now: counts[r.id] ?? 0, past: state.log.filter((e) => e.ruleId === r.id).length })),
       suggestions: suggestions(state.log, [...rules, ...proposals.map((p) => p.rule)], state.ignoredSuggestions),
       skipped: state.log.filter((e) => e.skip && !e.restored && Date.parse(e.at) > Date.parse(state.learnedAt ?? 0)).length,
       log: state.log.slice(0, 60).map(({ copy, item, ...e }) => ({ ...e, group: item ? groupOf(item) : null, canRestore: Boolean(copy) && !e.restored })),
-      lastRefresh: state.lastRefresh, error: state.error,
+      stuck: state.stuck.map((p) => ({ key: p.key, repo: p.repo, title: p.title, url: p.url, createdAt: p.createdAt, why: stuck(p, now) }))
+        .filter((p) => p.why && state.ignoredStuck[p.key] !== p.why).sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)),
+      lastRefresh: state.lastRefresh, error: state.error ?? state.stuckError,
     };
   }
 

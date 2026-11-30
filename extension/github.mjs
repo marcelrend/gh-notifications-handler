@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import tls from "node:tls";
 import { promisify } from "node:util";
+import { findOrigin, isBump } from "./origin.mjs";
 
 const run = promisify(execFile);
 
@@ -92,6 +93,8 @@ export class GitHub {
     this.token = token;
     this.api = endpoints(host);
     this.pollSeconds = 60;
+    this.aiReviewer = "";
+    this.bots = [];
   }
 
   async rest(method, route, body) {
@@ -219,7 +222,7 @@ export class GitHub {
       const data = await this.graphql(`query{${chunk.map((ref, i) => this.part(ref, i)).join("\n")}}`);
       chunk.forEach((ref, i) => {
         const node = data[`r${i}`]?.node;
-        if (node) out.set(ref.key, detail(node, ref, login));
+        if (node) out.set(ref.key, detail(node, ref, login, this));
       });
     });
     // Three at a time: quick enough, and gentle on a shared server.
@@ -236,11 +239,12 @@ export class GitHub {
     const pr = type === "PullRequest";
     const talk = "comments(last:30){nodes{author{login __typename} createdAt bodyText}}";
     const body = pr
-      ? `number title url state isDraft createdAt updatedAt reviewDecision mergeable author{login __typename} ${talk}
-         reviewThreads(last:30){nodes{isResolved comments(last:10){nodes{author{login __typename} createdAt bodyText}}}}
+      ? `number title url body headRefName state isDraft createdAt updatedAt reviewDecision mergeable author{login __typename} ${talk}
+         early:comments(first:10){nodes{author{login __typename}}} reviews(last:30){nodes{author{login __typename}}}
+         reviewThreads(last:50){totalCount nodes{isResolved start:comments(first:1){nodes{author{login __typename}}} comments(last:10){nodes{author{login __typename} createdAt bodyText}}}}
          labels(first:10){nodes{name}} reviewRequests(first:10){nodes{${REVIEWER}}}
          commits(last:1){nodes{commit{statusCheckRollup{state}}}}
-         asked:timelineItems(last:20,itemTypes:[REVIEW_REQUESTED_EVENT]){nodes{...on ReviewRequestedEvent{createdAt ${REVIEWER}}}}
+         asked:timelineItems(last:20,itemTypes:[REVIEW_REQUESTED_EVENT]){nodes{...on ReviewRequestedEvent{createdAt actor{login __typename} ${REVIEWER}}}}
          tl:timelineItems(${range},itemTypes:[${PR_TYPES}]){nodes{${PR_EVENTS}}}`
       : `number title url state createdAt updatedAt author{login __typename} ${talk} labels(first:10){nodes{name}}
          tl:timelineItems(${range},itemTypes:[${ISSUE_TYPES}]){nodes{${ISSUE_EVENTS}}}`;
@@ -291,11 +295,54 @@ export class GitHub {
         reviews(last:20){nodes{id state author{login __typename} bodyText url}}}}}`,
       { owner, name, number: Number(number) },
     );
-    return openRemarks(data.repository.pullRequest, login);
+    return openRemarks(data.repository.pullRequest, login, this.bots);
+  }
+
+  // Open PRs by one author. Reads the repos themselves, so it also works for apps that search cannot find.
+  async openPrsBy(author, repos) {
+    const usable = repos.filter((r) => r.split("/").length === 2 && r.split("/").every((p) => NAME.test(p)));
+    const found = [];
+    const page = (repo, alias, after) => {
+      const [owner, name] = repo.split("/");
+      return `${alias}:repository(owner:${JSON.stringify(owner)},name:${JSON.stringify(name)}){nameWithOwner pullRequests(states:OPEN,first:100${after ? `,after:${JSON.stringify(after)}` : ""}){
+        pageInfo{hasNextPage endCursor} nodes{number author{login __typename}}}}`;
+    };
+    for (let i = 0; i < usable.length; i += CHUNK) {
+      const chunk = usable.slice(i, i + CHUNK);
+      const data = await this.graphql(`query{${chunk.map((repo, n) => page(repo, `r${n}`)).join("\n")}}`);
+      for (let [n, repo] of chunk.entries()) {
+        let part = data[`r${n}`];
+        for (let pages = 1; part; pages += 1) {
+          for (const pr of part.pullRequests.nodes) if (sameLogin(pr?.author?.login, author)) found.push({ repo: part.nameWithOwner, number: pr.number });
+          const { hasNextPage, endCursor } = part.pullRequests.pageInfo;
+          part = hasNextPage && pages < 5 ? (await this.graphql(`query{${page(repo, "r0", endCursor)}}`)).r0 : null;
+        }
+      }
+    }
+    const out = [];
+    for (let i = 0; i < Math.min(found.length, 200); i += CHUNK) {
+      const chunk = found.slice(i, i + CHUNK);
+      const data = await this.graphql(`query{${chunk.map(({ repo, number }, n) => {
+        const [owner, name] = repo.split("/");
+        return `r${n}:repository(owner:${JSON.stringify(owner)},name:${JSON.stringify(name)}){node:pullRequest(number:${Number(number)}){
+          title url isDraft createdAt reviewDecision mergeable commits(last:1){nodes{commit{committedDate statusCheckRollup{state}}}}}}`;
+      }).join("\n")}}`);
+      chunk.forEach(({ repo, number }, n) => {
+        const node = data[`r${n}`]?.node;
+        if (!node) return;
+        const commit = node.commits?.nodes?.[0]?.commit;
+        out.push({
+          key: `${repo}#${number}`, repo, number, title: node.title, url: node.url, draft: node.isDraft, createdAt: node.createdAt,
+          reviewDecision: node.reviewDecision ?? null, mergeable: node.mergeable ?? null, ci: CI[commit?.statusCheckRollup?.state] ?? null, pushedAt: commit?.committedDate ?? null,
+        });
+      });
+    }
+    return out;
   }
 }
 
-export function openRemarks(pr, login) {
+export function openRemarks(pr, login, bots = []) {
+  const isBot = (actor) => isAnyBot(actor, bots);
   const out = [];
   for (const thread of pr.reviewThreads?.nodes ?? []) {
     const comments = thread?.comments.nodes ?? [];
@@ -319,12 +366,16 @@ export function openRemarks(pr, login) {
   return out;
 }
 
-const isBot = (actor) => !actor || actor.__typename === "Bot" || /\[bot\]$|-bot$/i.test(actor.login);
+const CI = { SUCCESS: "passed", FAILURE: "failed", ERROR: "failed", PENDING: "pending", EXPECTED: "pending" };
+// A bot is "name" in one API and "name[bot]" in the other.
+const plainLogin = (login) => String(login ?? "").trim().toLowerCase().replace(/^@/, "").replace(/\[bot\]$/, "");
+export const sameLogin = (a, b) => plainLogin(a) !== "" && plainLogin(a) === plainLogin(b);
+const isAnyBot = (actor, names = []) => !actor || actor.__typename === "Bot" || /\[bot\]$|-bot$/i.test(actor.login) || names.some((n) => sameLogin(n, actor.login));
 const reviewerName = (r) => r?.login ?? r?.name ?? "someone";
 
 // The newest answer by a person to something you wrote. In a review thread that is any later comment.
 // A normal conversation has no threads, so there only the first person after you counts.
-function replyToYou(node, ref, login) {
+function replyToYou(node, ref, login, isBot) {
   const found = [];
   const byMe = (c) => c?.author?.login === login;
   for (const thread of node.reviewThreads?.nodes ?? []) {
@@ -341,7 +392,22 @@ function replyToYou(node, ref, login) {
   return newest ? { who: newest.author.login, at: newest.createdAt, text: String(newest.bodyText ?? "").slice(0, 400) } : null;
 }
 
-export function detail(node, ref, login) {
+// Did the AI reviewer run, and are its inline comments resolved?
+function aiReview(node, name) {
+  if (!name) return null;
+  const by = (c) => sameLogin(c?.author?.login, name);
+  const list = node.reviewThreads?.nodes ?? [];
+  const threads = list.filter((t) => t && by(t.start?.nodes?.[0] ?? t.comments?.nodes?.[0]));
+  const said = [...(node.early?.nodes ?? []), ...(node.comments?.nodes ?? []), ...(node.reviews?.nodes ?? [])];
+  return {
+    ran: threads.length > 0 || said.some(by), total: threads.length, open: threads.filter((t) => !t.isResolved).length,
+    // Very long reviews are not read completely, so then "all resolved" is not certain.
+    partial: (node.reviewThreads?.totalCount ?? 0) > list.length,
+  };
+}
+
+export function detail(node, ref, login, { aiReviewer = "", bots = [] } = {}) {
+  const isBot = (actor) => isAnyBot(actor, bots);
   const mention = new RegExp(`(^|[^\\w-])@${login.replace(/[^\w-]/g, "\\$&")}(?![\\w-])`, "i");
   const changes = [];
   let mentioned = false;
@@ -362,7 +428,19 @@ export function detail(node, ref, login) {
   }
   const checks = node.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state;
   const asked = node.asked?.nodes ?? [];
+  // A person wrote your name in a comment. A changelog in a description does not count here.
+  const words = [...(node.comments?.nodes ?? []), ...(node.reviewThreads?.nodes ?? []).flatMap((t) => t?.comments?.nodes ?? [])];
+  const called = words.some((c) => c && !isBot(c.author) && c.author.login !== login && mention.test(c.bodyText ?? ""));
+  const request = asked.filter((a) => a && reviewerName(a.requestedReviewer) === login).at(-1);
+  const bot = isBot(node.author);
+  const about = { title: node.title, body: node.body, branch: node.headRefName, repo: ref.repo, host: URL.canParse(node.url ?? "") ? new URL(node.url).host : "", bot };
+  const pull = ref.type === "PullRequest" || node.headRefName !== undefined;
   return {
+    authorBot: bot,
+    bump: pull && isBump(about),
+    origin: pull && ref.repo ? findOrigin(about) : null,
+    called: called || changes.some((c) => c.human && mention.test(c.text)),
+    askedByBot: Boolean(request?.actor) && isBot(request.actor),
     title: node.title,
     url: node.url,
     state: node.isDraft && node.state === "OPEN" ? "draft" : node.state.toLowerCase(),
@@ -371,14 +449,15 @@ export function detail(node, ref, login) {
     updatedAt: node.updatedAt,
     reviewDecision: node.reviewDecision ?? null,
     mergeable: node.mergeable ?? null,
-    ci: { SUCCESS: "passed", FAILURE: "failed", ERROR: "failed", PENDING: "pending", EXPECTED: "pending" }[checks] ?? null,
+    ci: CI[checks] ?? null,
     reviewers: (node.reviewRequests?.nodes ?? []).map(({ requestedReviewer: r }) => ({
       name: reviewerName(r),
       since: asked.filter((a) => a && reviewerName(a.requestedReviewer) === reviewerName(r)).at(-1)?.createdAt ?? node.createdAt,
     })),
     changes,
     mentioned,
-    replied: replyToYou(node, ref, login),
+    replied: replyToYou(node, ref, login, isBot),
+    aiReview: pull ? aiReview(node, aiReviewer) : null,
     detailsOk: true,
   };
 }

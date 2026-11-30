@@ -9,11 +9,12 @@ import { FakeAi, OpenCode } from "../extension/ai.mjs";
 import { cleanRemarks, parseAnswer } from "../extension/cards.mjs";
 import { Engine } from "../extension/engine.mjs";
 import { FakeGitHub } from "../extension/fake.mjs";
-import { GitHub, detail, endpoints, findToken, openRemarks } from "../extension/github.mjs";
+import { GitHub, detail, endpoints, findToken, openRemarks, sameLogin } from "../extension/github.mjs";
 import { Jobs } from "../extension/jobs.mjs";
 import { Notifier } from "../extension/notify.mjs";
+import { findOrigin } from "../extension/origin.mjs";
 import { Repos, remoteName } from "../extension/repos.mjs";
-import { candidates, classify, glob, matches, titlePattern, validateRule } from "../extension/rules.mjs";
+import { candidates, classify, glob, matches, protection, stuck, titlePattern, validateRule } from "../extension/rules.mjs";
 import { startServer } from "../extension/server.mjs";
 
 async function setup(t) {
@@ -59,7 +60,7 @@ test("people who wait come first, your own PRs are a separate lane", async (t) =
   const { engine } = await setup(t);
   const snap = await engine.snapshot();
   assert.equal(keys(snap, "waiting")[0], "acme/payments#412");
-  assert.deepEqual(new Set(keys(snap, "waiting")), new Set(["acme/payments#412", "acme/docs#57", "acme/search#130", "acme/it-requests#2210", "acme/mobile#140"]));
+  assert.deepEqual(new Set(keys(snap, "waiting")), new Set(["acme/payments#412", "acme/docs#57", "acme/search#130", "acme/it-requests#2210", "acme/mobile#140", "acme/mobile#151"]));
   assert.deepEqual(snap.mine.map((i) => [i.key, i.lane]), [["acme/api#91", "ready"], ["acme/api#88", "act"], ["acme/web#301", "waiting"], ["acme/web#310", "draft"]]);
   assert.deepEqual(snap.mine[2].waiting, [{ name: "alex", days: 4 }]);
   assert.equal(snap.waiting[0].person.name, "sam");
@@ -435,7 +436,7 @@ test("a failing AI is reported, not retried forever, and the page still works", 
   await jobs.prepareAll();
   assert.equal(calls, first);
   assert.deepEqual(jobs.status().failed, ["no credit"]);
-  assert.equal((await engine.snapshot()).waiting.length, 5);
+  assert.equal((await engine.snapshot()).waiting.length, 6);
 });
 
 test("remarks on your PR come with a fix, a reply or a question", async (t) => {
@@ -596,7 +597,8 @@ test("a reply to your comment waits for you and cannot be cleared by a rule", as
 
 test("the queries ask for what the replies need", () => {
   const gh = new GitHub({ host: "github.example.com", token: "x" });
-  assert.match(gh.part({ repo: "a/b", number: 1, type: "PullRequest" }, 0), /reviewThreads\(last:30\)/);
+  const query = gh.part({ repo: "a/b", number: 1, type: "PullRequest" }, 0);
+  for (const piece of [/reviewThreads\(last:50\)\{totalCount/, /start:comments\(first:1\)/, /reviews\(last:30\)/, / body headRefName /, /asked:.*actor\{login/]) assert.match(query, piece);
   assert.match(gh.part({ repo: "a/b", number: 1, type: "Issue" }, 0), /comments\(last:30\)/);
 });
 
@@ -737,4 +739,133 @@ test("a notification nobody confirms is sent the simple way, so errors come out"
   await fine.notifier.announce([waits(1)]);
   assert.equal(fine.notifier.error, null);
   assert.equal(fine.notifier.waiting, 0);
+});
+
+test("the origin of an update PR", () => {
+  const host = "github.example.com";
+  const of = (title, body = "", extra = {}) => findOrigin({ title, body, host, repo: "acme/shop", ...extra });
+  assert.equal(of("Bump ui-kit from 1.0 to 2.0", `Bumps [ui-kit](https://${host}/acme/ui-kit).`), "acme/ui-kit");
+  assert.equal(of("Update dependency @acme/ui-kit to v2"), "@acme/ui-kit");
+  assert.equal(of("Bump ui-kit from 1.0 to 2.0"), "ui-kit");
+  assert.equal(of("Update all dependencies", `https://${host}/acme/a/pull/1 https://${host}/acme/b/pull/2`), null, "several things have no single origin");
+  assert.equal(of("Fix the cart", `See https://${host}/acme/ui-kit/pull/3`), null, "not an update");
+  assert.equal(of("Bump ui-kit to 2", "x".repeat(200_000)), "ui-kit");
+});
+
+test("a bot that names you in its changelog asks for no answer", async (t) => {
+  const { engine } = await setup(t);
+  const snap = await engine.snapshot();
+  assert.ok(keys(snap, "rest").includes("acme/shop#510"));
+  assert.equal(snap.waiting.find((i) => i.key === "acme/mobile#151").ask, "look");
+});
+
+test("not interested in one origin clears its updates everywhere, and can be undone", async (t) => {
+  const { engine, gh } = await setup(t);
+  const item = everything(await engine.snapshot()).find((i) => i.key === "acme/shop#510");
+  assert.equal(item.mutes[0].id, "origin");
+  const result = await engine.mute("acme/shop#510", "origin");
+  assert.equal(result.ok, true);
+  let snap = await engine.snapshot();
+  const visible = () => [...snap.waiting, ...snap.rest].map((i) => i.key);
+  assert.ok(!visible().includes("acme/shop#510") && !visible().includes("acme/billing#340"));
+  // Not by a bot, so this one needs its own click.
+  assert.ok(visible().includes("acme/mobile#151"));
+  assert.equal((await engine.mute("acme/mobile#151", "origin")).ok, true);
+  assert.equal(await engine.unmute(result.ruleId, result.ids), undefined);
+  snap = await engine.snapshot();
+  assert.ok(visible().includes("acme/shop#510") && visible().includes("acme/billing#340"));
+  // Once a person really calls you, it stays.
+  answer(gh, "acme/billing#340", "kim", "@you can you check this one?");
+  await engine.refresh({ force: true });
+  assert.equal((await engine.mute("acme/billing#340", "origin")).ok, false);
+});
+
+test("mute never reaches what a person asks of you", () => {
+  const rule = { mute: true, when: { origin: "acme/ui-kit" }, action: "done", evenIfHumansComment: true };
+  const base = { key: "a/b#1", repo: "a/b", type: "PullRequest", number: 1, title: "Bump ui-kit", reason: "mention", mentioned: true, state: "open", author: "bumper", authorBot: true, bump: true, origin: "acme/ui-kit", called: false, askedByBot: true, detailsOk: true, changes: [], review: "direct" };
+  assert.equal(protection(base, rule), null);
+  assert.ok(protection(base, null));
+  for (const over of [{ askedByBot: false }, { called: true }, { authorBot: false, author: "kim" }, { replied: { who: "kim" } }, { detailsOk: false }, { origin: "acme/x" , bump: false }]) {
+    assert.ok(protection({ ...base, ...over }, rule), JSON.stringify(over));
+  }
+  assert.ok(protection({ ...base, review: null, reason: "assign", mentioned: false }, rule));
+});
+
+test("AI reviewer: did it run, and are its comments resolved", () => {
+  const by = (login) => ({ author: { login, __typename: "User" }, createdAt: "2026-11-30T10:00:00Z", bodyText: "x" });
+  const thread = (isResolved, login) => ({ isResolved, start: { nodes: [by(login)] }, comments: { nodes: [by(login)] } });
+  const ref = { key: "a/b#1", repo: "a/b", number: 1, type: "PullRequest" };
+  const run = (over, name = "Checker[bot]") => detail({
+    __typename: "PullRequest", title: "x", url: "", state: "OPEN", author: by("you").author, comments: { nodes: [] }, reviews: { nodes: [] }, early: { nodes: [] },
+    reviewThreads: { totalCount: 0, nodes: [] }, labels: { nodes: [] }, reviewRequests: { nodes: [] }, commits: { nodes: [] }, asked: { nodes: [] }, tl: { nodes: [] }, ...over,
+  }, ref, "you", { aiReviewer: name, bots: [name] }).aiReview;
+  assert.equal(run({}, ""), null);
+  assert.deepEqual(run({}), { ran: false, total: 0, open: 0, partial: false });
+  assert.equal(run({ early: { nodes: [by("checker")] } }).ran, true);
+  assert.equal(run({ reviews: { nodes: [by("checker")] } }).ran, true);
+  assert.deepEqual(run({ reviewThreads: { totalCount: 3, nodes: [thread(true, "checker"), thread(false, "checker"), thread(false, "kim")] } }), { ran: true, total: 2, open: 1, partial: false });
+  assert.equal(run({ reviewThreads: { totalCount: 80, nodes: [thread(true, "checker")] } }).partial, true);
+  assert.ok(sameLogin("@Checker", "checker[bot]"));
+  assert.ok(!sameLogin("", ""));
+});
+
+test("remarks of your named bots are not a person's", () => {
+  const pr = { reviewThreads: { nodes: [{ id: "t", isResolved: false, comments: { nodes: [{ author: { login: "plain-checker", __typename: "User" }, bodyText: "x" }] } }] }, comments: { nodes: [] }, reviews: { nodes: [] } };
+  assert.equal(openRemarks(pr, "you").length, 1);
+  assert.equal(openRemarks(pr, "you", ["plain-checker"]).length, 0);
+});
+
+test("when an update PR is stuck", () => {
+  const now = Date.parse("2026-11-30T12:00:00Z");
+  const hours = (n) => new Date(now - n * 3_600_000).toISOString();
+  const of = (over) => stuck({ draft: false, mergeable: "MERGEABLE", ci: "passed", reviewDecision: "APPROVED", createdAt: hours(1), pushedAt: hours(1), ...over }, now);
+  assert.equal(of({}), null);
+  assert.equal(of({ ci: "failed" }), "failed");
+  assert.equal(of({ ci: "failed", draft: true }), null);
+  assert.equal(of({ ci: "failed", mergeable: "CONFLICTING" }), "conflict");
+  assert.equal(of({ reviewDecision: "CHANGES_REQUESTED" }), "changes");
+  assert.equal(of({ ci: "pending" }), null);
+  assert.equal(of({ ci: "pending", pushedAt: hours(30) }), "hanging");
+  assert.equal(of({ reviewDecision: "REVIEW_REQUIRED", createdAt: hours(50) }), null);
+  assert.equal(of({ reviewDecision: "REVIEW_REQUIRED", createdAt: hours(80) }), "review");
+  assert.equal(of({ createdAt: hours(80) }), "old");
+});
+
+test("stuck updates: hidden until the reason changes, and a problem never blocks the inbox", async (t) => {
+  const { engine, gh } = await setup(t);
+  const whys = async () => (await engine.snapshot()).stuck.map((p) => [p.key, p.why]);
+  assert.equal((await whys()).length, 4);
+  await engine.ignoreStuck(["acme/shop#700"]);
+  assert.equal((await whys()).length, 3);
+  gh.updates[0].mergeable = "CONFLICTING";
+  await engine.refresh({ force: true });
+  assert.ok((await whys()).some(([key, why]) => key === "acme/shop#700" && why === "conflict"));
+  gh.openPrsBy = async () => { throw new Error("no access"); };
+  await engine.refresh({ force: true });
+  const snap = await engine.snapshot();
+  assert.match(snap.error, /no access/);
+  assert.equal(snap.stuck.length, 4, "keeps the last known list");
+  assert.ok(snap.waiting.length > 0);
+});
+
+test("the update bot's PRs are read per repo, page by page", async () => {
+  const gh = new GitHub({ host: "github.example.com", token: "x" });
+  const asked = [];
+  const list = (nodes, hasNextPage = false) => ({ nameWithOwner: "acme/shop", pullRequests: { pageInfo: { hasNextPage, endCursor: "c1" }, nodes } });
+  gh.graphql = async (query) => {
+    asked.push(query);
+    if (query.includes("isDraft")) return { r0: { node: { title: "Update x", url: "u", isDraft: false, createdAt: "c", mergeable: "MERGEABLE", reviewDecision: null, commits: { nodes: [{ commit: { committedDate: "d", statusCheckRollup: { state: "FAILURE" } } }] } } }, r1: null };
+    if (query.includes("after:")) return { r0: list([{ number: 2, author: { login: "renew" } }]) };
+    return { r0: list([{ number: 1, author: { login: "renew" } }, { number: 9, author: { login: "kim" } }, { number: 8, author: null }], true), r1: null };
+  };
+  const found = await gh.openPrsBy("renew[bot]", ["acme/shop", "acme/gone", 'bad"/x', "nope"]);
+  assert.deepEqual(found.map((p) => [p.key, p.ci]), [["acme/shop#1", "failed"]]);
+  assert.equal(asked.length, 3);
+  assert.ok(!asked.some((q) => q.includes("bad")));
+});
+
+test("repos to watch must look like owner/repo", async (t) => {
+  const { engine } = await setup(t);
+  await assert.rejects(engine.saveSettings({ updateRepos: "acme/shop, oops" }), /oops/);
+  await engine.saveSettings({ updateRepos: "acme/shop, acme/web", updateBot: "renew", aiReviewer: "checker" });
 });

@@ -3,7 +3,8 @@
 A calm, visual page for GitHub Enterprise notifications, across all your repos. It runs on your own machine.
 
 - **Waiting for you**: one tile per person who waits. Click it, act, and it moves on to the next one.
-- **Your delivery**: your own PRs as a line of four stops. Written, checks, review, merge.
+- **Your delivery**: your own PRs as a line of stops. Checks, AI review (if you use one), review, merge. One phrase says where it is.
+- **Stuck updates**: open PRs of your update bot that do not get in by themselves.
 - **The rest**: piles. Click ✕ on what you do not care about, then let AI learn from it.
 
 No dependencies besides Node 18 or newer. It starts with pretend data.
@@ -24,6 +25,9 @@ Run the `start` command the installer prints and open the link. Then fill in Set
 | GitHub host | For example `github.example.com` |
 | AI program | `opencode`, when it is installed and connected. Empty: everything works, without prepared cards |
 | Folders with your repos | Where your clones are, so AI can look into remarks on your PRs |
+| AI reviewer on PRs | Login of the bot that comments on PRs |
+| Update bot | Login of the bot that opens update PRs, for example Renovate |
+| Repos to watch for it | `owner/repo, owner/repo`. Empty: the repos you cloned (at most 100) |
 
 The token comes from the gh login and is never saved. If it lacks access to notifications:
 `gh auth refresh --hostname github.example.com --scopes notifications`.
@@ -43,6 +47,25 @@ AI never waits for you to ask. After each refresh the server asks it for data in
 **Use fix** puts the change in a separate git worktree. Nothing is committed or pushed. **Copy and open** copies the reply and opens
 GitHub. Nothing is ever posted for you.
 
+## Not interested in
+
+An open update PR has buttons to stop it. **ui-kit updates** clears the updates that come from ui-kit, in every repo, now and later.
+**all of shop** does it for one repo. Only buttons that can work are shown, and Undo brings everything back.
+
+The origin comes from the title, the branch and the links in the PR. A PR that updates several things has none. If the author is not
+a bot, only updates by that same author are cleared.
+
+The draft answer on a tile is only text to copy. The page sends nothing and learns nothing from it.
+
+## Your bots
+
+With the logins in Settings, with or without `[bot]`:
+
+- **AI reviewer**: each PR shows if it ran and how many of its inline comments are not resolved. For more than 50 threads it
+  does not claim that all are resolved.
+- **Update bot**: checked every 10 minutes. Stuck means checks failed, a merge conflict, changes requested, checks that hang for a day,
+  or open for 3 days. ✕ hides one until it is stuck for another reason. Drafts are skipped.
+
 ## Desktop notifications
 
 On Linux, when someone starts waiting for you: a review request, a mention, or a reply to your comment. Your own PRs and the rest
@@ -57,6 +80,8 @@ stay silent. The first load is silent, and more than three at once become one.
 
 - Rules and AI never clear: direct review requests, replies to you, your open PRs, mentions, assignments, deployment approvals,
   security alerts. This is checked in code, not in a prompt.
+- A bot's update PR that only names you in its text is not a mention by a person. Not interested in an origin also clears review
+  requests that a bot made on a bot's PR. A review request or mention by a person stays.
 - A rule keeps an item when a person commented. Before clearing, it checks that nothing new came in. If loading partly fails,
   nothing is cleared automatically.
 - Done on a personal review request keeps it, faded, because that person still waits.

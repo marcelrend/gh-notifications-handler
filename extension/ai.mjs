@@ -116,6 +116,7 @@ export class FakeAi {
         { key: "acme/it-requests#2210", headline: "Who pays for the load test tool?", ask: "answer", size: 1, reply: "Please bill this to our team. Tell me if you need a cost center." },
         { key: "acme/search#130", headline: "Cache drops on language switch", ask: "answer", size: 1, reply: "Fine by me, switching language is rare. Thanks for explaining." },
         { key: "acme/mobile#140", headline: "New camera library", ask: "review", size: 2, changes: [{ kind: "changed", text: "Camera library upgraded" }] },
+        { key: "acme/mobile#151", headline: "ui-kit 4.2 comes to mobile", ask: "look", size: 1 },
       ],
     });
   }
