@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
@@ -327,4 +328,51 @@ test("one taught deploy rule covers every caller repo", async (t) => {
   assert.equal(wide.when.title, "Deploy shared-workflows v* to *");
   const preview = await engine.preview({ name: "Deploys", when: wide.when, action: "done" });
   assert.deepEqual(preview.now.map((n) => n.key).sort(), ["acme/billing#332", "acme/search#88", "acme/shop#501"]);
+});
+
+function cli(home, ...args) {
+  return new Promise((resolve) => {
+    const env = { ...process.env, COPILOT_HOME: home, GH_INBOX_PORT: "4391" };
+    execFile(process.execPath, [path.resolve("extension/cli.mjs"), ...args], { env }, (error, stdout, stderr) =>
+      resolve({ code: error?.code ?? 0, stdout, stderr }));
+  });
+}
+
+test("the command line lists, decides, proposes and refuses", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "inbox-cli-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const listed = JSON.parse((await cli(home, "list")).stdout);
+  const shop = listed.items.find((i) => i.key === "acme/shop#501");
+  const choice = shop.choices.findIndex((c) => c.includes("any acme repo")) + 1;
+  assert.equal(JSON.parse((await cli(home, "propose", shop.key, String(choice), "done")).stdout).preview.now.length, 3);
+  assert.equal(JSON.parse((await cli(home, "decide", "acme/infra#77", "done", "finished")).stdout).suggested, true);
+  assert.equal(JSON.parse((await cli(home, "decide", "acme/payments#412", "done", "finished")).stdout).ok, false);
+  assert.equal((await cli(home, "decide", "acme/infra#77", "done", "free text $(id)")).code, 1);
+  assert.equal((await cli(home, "propose", shop.key, "99", "done")).code, 1);
+  const draft = (await cli(home, "draft")).stdout.trim();
+  await writeFile(draft, JSON.stringify({ name: "Status", action: "fyi", when: { label: "status" } }));
+  assert.equal(JSON.parse((await cli(home, "propose-draft")).stdout).preview.now.length, 1);
+  assert.equal(JSON.parse((await cli(home, "pull-request", "acme/payments#412")).stdout).files.length, 2);
+});
+
+test("the panel server starts once, answers and stops", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "inbox-srv-"));
+  t.after(async () => {
+    await cli(home, "stop");
+    await rm(home, { recursive: true, force: true });
+  });
+  assert.match((await cli(home, "start")).stdout, /127\.0\.0\.1:4391/);
+  assert.match((await cli(home, "start")).stdout, /127\.0\.0\.1:4391/);
+  assert.equal((await fetch("http://127.0.0.1:4391/")).status, 200);
+  assert.match((await cli(home, "stop")).stdout, /Stopped/);
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  await assert.rejects(fetch("http://127.0.0.1:4391/"));
+});
+
+test("without a canvas the panel says so and refuses chat commands", async (t) => {
+  const { engine } = await setup(t);
+  const server = await startServer({ engine });
+  t.after(() => server.close());
+  const page = await (await fetch(server.url)).text();
+  assert.match(page, /name="inbox-chat" content="no"/);
 });

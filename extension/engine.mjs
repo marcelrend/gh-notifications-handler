@@ -463,7 +463,8 @@ export class Engine {
       items: BUCKETS.filter((b) => b !== "hidden").flatMap((section) =>
         snap.sections[section].map((i) => ({
           key: i.key, section, why: i.why, type: i.type, title: i.title, reason: i.reason, author: i.author, labels: i.labels, state: i.state,
-          protected: i.protected, waiting: i.waiting, changes: i.changes.map((c) => ({ who: c.who, what: c.kind, text: c.text.slice(0, 200) })),
+          protected: i.protected, waiting: i.waiting, choices: i.candidates.map((c, n) => `${n + 1}. ${c.label}`),
+          changes: i.changes.map((c) => ({ who: c.who, what: c.kind, text: c.text.slice(0, 200) })),
         }))),
     };
   }

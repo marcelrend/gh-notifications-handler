@@ -11,7 +11,7 @@ const FILES = {
 };
 const MAX_BODY = 20_000;
 
-export async function startServer({ engine, ask = null, port = 0 }) {
+export async function startServer({ engine, ask = null, quit = null, port = 0 }) {
   const secret = randomBytes(24).toString("base64url");
   let origin = "";
 
@@ -27,6 +27,10 @@ export async function startServer({ engine, ask = null, port = 0 }) {
     proposal: ({ id, accept, auto }) => engine.answerProposal(String(id), accept === true, { auto: auto === true }),
     suggestion: ({ id, accept, auto }) => engine.answerSuggestion(String(id), accept === true, { auto: auto === true }),
     settings: ({ patch }) => engine.saveSettings(patch ?? {}),
+    quit: () => {
+      if (!quit) throw new Error("This panel cannot be stopped from here.");
+      quit();
+    },
     ask: async ({ kind, key, text }) => {
       if (!ask) throw new Error("Chat is only available inside the Agents window.");
       await ask({ kind: String(kind), key: String(key ?? ""), text: String(text ?? "").slice(0, 2000) });

@@ -44,6 +44,27 @@ async function call(path, body) {
 
 const command = (name, input = {}) => call("/command", { name, ...input });
 
+// With a canvas the prompt goes straight into the chat. Otherwise you paste it there.
+const PROMPTS = {
+  review: ({ key }) => `Use the inbox-review skill for ${key}.`,
+  teach: ({ text }) => `Use the inbox-teach skill. I want: ${text.trim()}`,
+  sweep: () => "Use the inbox-sweep skill.",
+};
+const SENT = chat ? "Sent to the chat." : "Prompt copied. Paste it in the chat.";
+
+async function ask(kind, input = {}) {
+  if (chat) await command("ask", { kind, ...input });
+  else await copy(PROMPTS[kind](input));
+}
+
+async function copy(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    window.prompt("Copy this text", text);
+  }
+}
+
 async function run(work, message = "") {
   if (busy) return;
   busy = true;
@@ -155,7 +176,7 @@ function drawItem(item) {
       item.pinned ? " · brought back" : "", item.hasThread && !item.unread ? " · read on GitHub" : ""),
     summary && el("div", { className: "changed" }, el("strong", {}, item.since ? "Since you last looked: " : "Recently: "), summary),
     el("div", { className: "actions" },
-      isPr && !item.mine && button("Review brief", () => run(() => command("ask", { kind: "review", key: item.key }), "Sent to the chat."), "Ask for a brief in the chat"),
+      isPr && !item.mine && button("Review brief", () => run(() => ask("review", { key: item.key }), SENT), chat ? "Ask for a brief in the chat" : "Copy a prompt for a brief"),
       item.waiting.length > 0 && button("Copy nudge", () => nudge(item), "Copy a message for the reviewers"),
       (item.hasThread || item.pinned || item.review === "team") && button("Done", () => clear(item, "done"), "Done (e)"),
       item.hasThread && button("Unsubscribe", () => clear(item, "unsubscribe"), "Unsubscribe (u)"),
@@ -195,12 +216,8 @@ const clear = (item, action) => run(() => command("act", { key: item.key, action
 async function nudge(item) {
   const names = item.waiting.map((w) => `@${w.name}`).join(" ");
   const text = `Hi ${names}, could you take a look at "${item.title}"? ${item.url}`;
-  try {
-    await navigator.clipboard.writeText(text);
-    status.textContent = "Nudge copied.";
-  } catch {
-    window.prompt("Copy this message", text);
-  }
+  await copy(text);
+  status.textContent = "Nudge copied.";
 }
 
 function drawTeach(item) {
@@ -321,15 +338,11 @@ document.getElementById("teach").addEventListener("submit", (event) => {
   const input = document.getElementById("teach-text");
   if (!input.value.trim()) return;
   run(async () => {
-    await command("ask", { kind: "teach", text: input.value });
+    await ask("teach", { text: input.value });
     input.value = "";
-  }, "Sent to the chat. The proposed rule appears here for your approval.");
+  }, `${SENT} The proposed rule appears here for your approval.`);
 });
-document.getElementById("sweep").addEventListener("click", () => run(() => command("ask", { kind: "sweep" }), "Sent to the chat."));
-if (!chat) {
-  for (const node of document.querySelectorAll("#teach input, #teach button")) node.disabled = true;
-  document.getElementById("teach-text").placeholder = "Available inside the Agents window";
-}
+document.getElementById("sweep").addEventListener("click", () => run(() => ask("sweep"), SENT));
 
 document.addEventListener("keydown", (event) => {
   if (event.ctrlKey || event.metaKey || event.altKey || event.target.closest("input, select, textarea, button, a")) return;
