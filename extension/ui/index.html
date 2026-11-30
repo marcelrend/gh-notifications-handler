@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="inbox-secret" content="__SECRET__">
+<meta name="inbox-chat" content="__CHAT__">
+<title>GitHub inbox</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <nav aria-label="Views">
+    <button data-view="inbox" aria-pressed="true">Inbox</button>
+    <button data-view="rules" aria-pressed="false">Rules</button>
+    <button data-view="log" aria-pressed="false">Cleared</button>
+    <button data-view="settings" aria-pressed="false">Settings</button>
+  </nav>
+  <span id="status" role="status"></span>
+  <button id="refresh">Refresh</button>
+</header>
+<div id="banner" hidden></div>
+<form id="teach">
+  <label for="teach-text">Teach it in your own words</label>
+  <input id="teach-text" maxlength="500" autocomplete="off" placeholder="Hide deploy PRs from shared-workflows unless they fail">
+  <button>Teach</button>
+  <button type="button" id="sweep">Let AI sort the rest</button>
+</form>
+<main id="main" tabindex="-1"></main>
+<footer>
+  <kbd>j</kbd> <kbd>k</kbd> move, <kbd>o</kbd> open, <kbd>e</kbd> done, <kbd>u</kbd> unsubscribe, <kbd>t</kbd> teach, <kbd>Enter</kbd> details
+</footer>
+<script type="module" src="/app.mjs"></script>
+</body>
+</html>

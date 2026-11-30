@@ -1,0 +1,312 @@
+// GitHub Enterprise client: REST for notifications, GraphQL for "what changed".
+import { execFile } from "node:child_process";
+import tls from "node:tls";
+import { promisify } from "node:util";
+
+const run = promisify(execFile);
+
+// Use the operating system's certificates, so company certificates are trusted.
+try {
+  if (tls.getCACertificates && tls.setDefaultCACertificates) {
+    tls.setDefaultCACertificates([...tls.getCACertificates("default"), ...tls.getCACertificates("system")]);
+  }
+} catch {
+  // Older runtimes: set NODE_EXTRA_CA_CERTS instead.
+}
+
+export function endpoints(host) {
+  if (!/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/i.test(host)) throw new Error("The host must look like github.example.com.");
+  if (host === "github.com") return { rest: "https://api.github.com", graphql: "https://api.github.com/graphql" };
+  if (host.endsWith(".ghe.com")) return { rest: `https://api.${host}`, graphql: `https://api.${host}/graphql` };
+  return { rest: `https://${host}/api/v3`, graphql: `https://${host}/api/graphql` };
+}
+
+export async function findToken(host, variable) {
+  if (process.env[variable]) return process.env[variable];
+  try {
+    const { stdout } = await run("gh", ["auth", "token", "--hostname", host], { timeout: 10_000, windowsHide: true });
+    if (stdout.trim()) return stdout.trim();
+  } catch {
+    // Reported below.
+  }
+  throw new Error(`No token. Set ${variable}, or run "gh auth login --hostname ${host}".`);
+}
+
+const REVIEWER = "requestedReviewer{__typename ...on User{login} ...on Team{name}}";
+const PR_EVENTS = `
+  __typename
+  ...on IssueComment{createdAt author{login __typename} bodyText}
+  ...on PullRequestReview{createdAt state author{login __typename} bodyText comments(first:20){totalCount nodes{bodyText}}}
+  ...on PullRequestCommit{commit{committedDate messageHeadline}}
+  ...on MergedEvent{createdAt actor{login __typename}}
+  ...on ClosedEvent{createdAt actor{login __typename}}
+  ...on ReopenedEvent{createdAt actor{login __typename}}
+  ...on ReviewRequestedEvent{createdAt actor{login __typename} ${REVIEWER}}
+  ...on ReadyForReviewEvent{createdAt actor{login __typename}}
+  ...on HeadRefForcePushedEvent{createdAt actor{login __typename}}`;
+const PR_TYPES =
+  "ISSUE_COMMENT,PULL_REQUEST_REVIEW,PULL_REQUEST_COMMIT,MERGED_EVENT,CLOSED_EVENT,REOPENED_EVENT,REVIEW_REQUESTED_EVENT,READY_FOR_REVIEW_EVENT,HEAD_REF_FORCE_PUSHED_EVENT";
+const ISSUE_EVENTS = `
+  __typename
+  ...on IssueComment{createdAt author{login __typename} bodyText}
+  ...on ClosedEvent{createdAt actor{login __typename}}
+  ...on ReopenedEvent{createdAt actor{login __typename}}
+  ...on LabeledEvent{createdAt actor{login __typename} label{name}}
+  ...on AssignedEvent{createdAt actor{login __typename}}`;
+const ISSUE_TYPES = "ISSUE_COMMENT,CLOSED_EVENT,REOPENED_EVENT,LABELED_EVENT,ASSIGNED_EVENT";
+
+const CHUNK = 10;
+const NAME = /^[\w.-]+$/;
+
+export class GitHub {
+  constructor({ host, token }) {
+    this.host = host;
+    this.token = token;
+    this.api = endpoints(host);
+    this.pollSeconds = 60;
+  }
+
+  async rest(method, route, body) {
+    const response = await fetch(this.api.rest + route, {
+      method,
+      redirect: "error",
+      signal: AbortSignal.timeout(30_000),
+      headers: {
+        accept: "application/vnd.github+json",
+        authorization: `Bearer ${this.token}`,
+        "user-agent": "github-inbox-triage",
+        ...(body ? { "content-type": "application/json" } : {}),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const poll = Number(response.headers.get("x-poll-interval"));
+    if (poll) this.pollSeconds = poll;
+    if (!response.ok) {
+      const detail = await response.json().then((j) => j.message, () => "");
+      const error = new Error(`GitHub answered ${response.status} to ${method} ${route.split("?")[0]}. ${detail ?? ""}`.trim());
+      error.status = response.status;
+      throw error;
+    }
+    const text = await response.text();
+    return { data: text ? JSON.parse(text) : null, more: /rel="next"/.test(response.headers.get("link") ?? "") };
+  }
+
+  async graphql(query, variables) {
+    const response = await fetch(this.api.graphql, {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(45_000),
+      headers: {
+        authorization: `Bearer ${this.token}`,
+        "content-type": "application/json",
+        "user-agent": "github-inbox-triage",
+      },
+      body: JSON.stringify({ query, variables }),
+    });
+    if (!response.ok) throw new Error(`GitHub answered ${response.status} to a GraphQL query.`);
+    const json = await response.json();
+    if (!json.data) throw new Error(`GraphQL: ${json.errors?.[0]?.message ?? "no data"}`);
+    return json.data;
+  }
+
+  async viewer() {
+    this.login ??= (await this.graphql("query{viewer{login}}")).viewer.login;
+    return this.login;
+  }
+
+  async notifications() {
+    const all = [];
+    for (let page = 1; page <= 10; page += 1) {
+      const { data, more } = await this.rest("GET", `/notifications?per_page=50&page=${page}`);
+      all.push(...data);
+      if (!more) break;
+    }
+    return all.map((n) => {
+      const number = /\/(?:pulls|issues)\/(\d+)$/.exec(n.subject.url ?? "")?.[1];
+      const repo = n.repository.full_name;
+      return {
+        thread: { id: String(n.id), updatedAt: n.updated_at, lastReadAt: n.last_read_at, unread: n.unread },
+        repo,
+        type: n.subject.type,
+        number: number ? Number(number) : null,
+        title: n.subject.title,
+        reason: n.reason,
+        updatedAt: n.updated_at,
+        url: this.webUrl(repo, n.subject.type, number),
+      };
+    });
+  }
+
+  webUrl(repo, type, number) {
+    const base = `https://${this.host}/${repo}`;
+    if (number) return `${base}/${type === "PullRequest" ? "pull" : "issues"}/${number}`;
+    if (type === "Release") return `${base}/releases`;
+    if (type === "Discussion") return `${base}/discussions`;
+    if (type === "CheckSuite" || type === "WorkflowRun") return `${base}/actions`;
+    return base;
+  }
+
+  async search(query) {
+    const found = [];
+    let after = null;
+    for (let page = 0; page < 4; page += 1) {
+      const { search } = await this.graphql(
+        `query($q:String!,$after:String){search(type:ISSUE,query:$q,first:50,after:$after){
+          pageInfo{hasNextPage endCursor} nodes{...on PullRequest{number repository{nameWithOwner}}}}}`,
+        { q: query, after },
+      );
+      found.push(...search.nodes.filter((n) => n?.number).map((n) => ({ repo: n.repository.nameWithOwner, number: n.number })));
+      if (!search.pageInfo.hasNextPage) break;
+      after = search.pageInfo.endCursor;
+    }
+    return found;
+  }
+
+  myPrs() {
+    return this.search("is:pr is:open archived:false author:@me");
+  }
+
+  async reviewRequests() {
+    const [all, direct] = await Promise.all([
+      this.search("is:pr is:open archived:false -author:@me review-requested:@me"),
+      this.search("is:pr is:open archived:false -author:@me user-review-requested:@me"),
+    ]);
+    const mine = new Set(direct.map((r) => `${r.repo}#${r.number}`));
+    return all.map((r) => ({ ...r, direct: mine.has(`${r.repo}#${r.number}`) }));
+  }
+
+  // refs: [{ key, repo, number, type, since }]. Returns a Map of key to details.
+  async enrich(refs) {
+    const login = await this.viewer();
+    const out = new Map();
+    const usable = refs.filter((r) => r.repo.split("/").length === 2 && r.repo.split("/").every((p) => NAME.test(p)));
+    const chunks = [];
+    for (let i = 0; i < usable.length; i += CHUNK) chunks.push(usable.slice(i, i + CHUNK));
+    const work = chunks.map((chunk) => async () => {
+      const data = await this.graphql(`query{${chunk.map((ref, i) => this.part(ref, i)).join("\n")}}`);
+      chunk.forEach((ref, i) => {
+        const node = data[`r${i}`]?.node;
+        if (node) out.set(ref.key, detail(node, ref, login));
+      });
+    });
+    // Three at a time: quick enough, and gentle on a shared server.
+    await Promise.all([0, 1, 2].map(async () => {
+      while (work.length) await work.shift()().catch((error) => (this.lastWarning = error.message));
+    }));
+    return out;
+  }
+
+  part({ repo, number, type, since }, index) {
+    const [owner, name] = repo.split("/");
+    const valid = since && !Number.isNaN(Date.parse(since));
+    const range = valid ? `last:40,since:${JSON.stringify(new Date(since).toISOString())}` : "last:5";
+    const pr = type === "PullRequest";
+    const body = pr
+      ? `number title url state isDraft createdAt updatedAt reviewDecision mergeable author{login __typename}
+         labels(first:10){nodes{name}} reviewRequests(first:10){nodes{${REVIEWER}}}
+         commits(last:1){nodes{commit{statusCheckRollup{state}}}}
+         asked:timelineItems(last:20,itemTypes:[REVIEW_REQUESTED_EVENT]){nodes{...on ReviewRequestedEvent{createdAt ${REVIEWER}}}}
+         tl:timelineItems(${range},itemTypes:[${PR_TYPES}]){nodes{${PR_EVENTS}}}`
+      : `number title url state createdAt updatedAt author{login __typename} labels(first:10){nodes{name}}
+         tl:timelineItems(${range},itemTypes:[${ISSUE_TYPES}]){nodes{${ISSUE_EVENTS}}}`;
+    const field = pr ? "pullRequest" : "issue";
+    return `r${index}:repository(owner:${JSON.stringify(owner)},name:${JSON.stringify(name)}){node:${field}(number:${Number(number)}){${body}}}`;
+  }
+
+  async thread(id) {
+    const { data } = await this.rest("GET", `/notifications/threads/${encodeURIComponent(id)}`);
+    return { updatedAt: data.updated_at };
+  }
+
+  done(id) {
+    return this.rest("DELETE", `/notifications/threads/${encodeURIComponent(id)}`);
+  }
+
+  unsubscribe(id) {
+    return this.rest("DELETE", `/notifications/threads/${encodeURIComponent(id)}/subscription`);
+  }
+
+  resubscribe(id) {
+    return this.rest("PUT", `/notifications/threads/${encodeURIComponent(id)}/subscription`, { ignored: false });
+  }
+
+  async pr(repo, number) {
+    const path = `/repos/${repo.split("/").map(encodeURIComponent).join("/")}/pulls/${Number(number)}`;
+    const [{ data: pull }, { data: files }] = await Promise.all([
+      this.rest("GET", path),
+      this.rest("GET", `${path}/files?per_page=100`),
+    ]);
+    return {
+      title: pull.title,
+      author: pull.user?.login,
+      description: pull.body ?? "",
+      changedFiles: pull.changed_files,
+      files: files.map((f) => ({ file: f.filename, status: f.status, added: f.additions, removed: f.deletions, patch: f.patch })),
+    };
+  }
+}
+
+const isBot = (actor) => !actor || actor.__typename === "Bot" || /\[bot\]$|-bot$/i.test(actor.login);
+const reviewerName = (r) => r?.login ?? r?.name ?? "someone";
+
+export function detail(node, ref, login) {
+  const mention = new RegExp(`(^|[^\\w-])@${login.replace(/[^\w-]/g, "\\$&")}(?![\\w-])`, "i");
+  const changes = [];
+  let mentioned = false;
+  for (const event of node.tl?.nodes ?? []) {
+    if (!event) continue;
+    const actor = event.author ?? event.actor ?? null;
+    if (actor?.login === login) continue;
+    const inline = event.comments?.nodes?.map((c) => c.bodyText) ?? [];
+    const text = [event.bodyText, ...inline].filter(Boolean).join("\n");
+    if (text && mention.test(text)) mentioned = true;
+    changes.push({
+      kind: kind(event),
+      who: actor?.login ?? null,
+      human: Boolean(actor) && !isBot(actor),
+      text: text.slice(0, 400),
+      at: event.createdAt ?? event.commit?.committedDate ?? null,
+    });
+  }
+  const checks = node.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state;
+  const asked = node.asked?.nodes ?? [];
+  return {
+    title: node.title,
+    url: node.url,
+    state: node.isDraft && node.state === "OPEN" ? "draft" : node.state.toLowerCase(),
+    author: node.author?.login ?? null,
+    labels: node.labels?.nodes?.map((l) => l.name) ?? [],
+    updatedAt: node.updatedAt,
+    reviewDecision: node.reviewDecision ?? null,
+    mergeable: node.mergeable ?? null,
+    ci: { SUCCESS: "passed", FAILURE: "failed", ERROR: "failed", PENDING: "pending", EXPECTED: "pending" }[checks] ?? null,
+    reviewers: (node.reviewRequests?.nodes ?? []).map(({ requestedReviewer: r }) => ({
+      name: reviewerName(r),
+      since: asked.filter((a) => a && reviewerName(a.requestedReviewer) === reviewerName(r)).at(-1)?.createdAt ?? node.createdAt,
+    })),
+    changes,
+    mentioned,
+    detailsOk: true,
+  };
+}
+
+function kind(event) {
+  switch (event.__typename) {
+    case "IssueComment": return "commented";
+    case "PullRequestReview": {
+      const verb = { APPROVED: "approved", CHANGES_REQUESTED: "requested changes", DISMISSED: "had a review dismissed" }[event.state] ?? "reviewed";
+      const count = event.comments?.totalCount ?? 0;
+      return count ? `${verb}, ${count} inline comment${count === 1 ? "" : "s"}` : verb;
+    }
+    case "PullRequestCommit": return `commit: ${event.commit.messageHeadline}`;
+    case "MergedEvent": return "merged it";
+    case "ClosedEvent": return "closed it";
+    case "ReopenedEvent": return "reopened it";
+    case "ReviewRequestedEvent": return `asked ${reviewerName(event.requestedReviewer)} to review`;
+    case "ReadyForReviewEvent": return "marked it ready for review";
+    case "HeadRefForcePushedEvent": return "force-pushed";
+    case "LabeledEvent": return `added label ${event.label?.name ?? ""}`;
+    case "AssignedEvent": return "changed the assignee";
+    default: return "updated it";
+  }
+}
