@@ -1,34 +1,85 @@
-// Panel UI. Text from GitHub is only ever inserted as text, never as HTML.
+// The page. It draws the dataset and nothing else. Text is only ever inserted as text, never as HTML.
 const secret = document.querySelector('meta[name="inbox-secret"]').content;
-const chat = document.querySelector('meta[name="inbox-chat"]').content === "yes";
-const main = document.getElementById("main");
-const status = document.getElementById("status");
-const banner = document.getElementById("banner");
+const $ = (id) => document.getElementById(id);
+const main = $("main");
+const sheet = $("sheet");
 
 let state = null;
-let view = "inbox";
+let view = "board";
 let shown = "";
-let busy = false;
-const expanded = new Set();
-const teaching = new Set();
+let open = null; // what the sheet shows: { kind, key }
+let toastTimer = null;
+const unfolded = new Set();
+const drafts = new Map();
 
-const SECTIONS = [
-  ["needs", "Needs you", "Nobody is waiting for you."],
-  ["mine", "Your open PRs", "No open PRs that wait for others."],
-  ["maybe", "Maybe", "Nothing here."],
-  ["fyi", "Good to know", "Nothing here."],
-  ["hidden", "Matched by your rules", "Nothing here."],
-];
+const ICONS = {
+  eye: "M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z",
+  bubble: "M4 5h16v11H9l-5 4z", check: "M4 12l5 5L20 6", x: "M6 6l12 12 M18 6L6 18", wrench: "M14 6a4 4 0 0 0 5 5l-9 9-4-4 9-9z M14 6l4-3",
+  bell: "M6 16V11a6 6 0 0 1 12 0v5l2 2H4z M10 21h4", rocket: "M5 15c0-7 5-12 14-12 0 9-5 14-12 14z M5 15l-2 6 6-2", ticket: "M3 7h18v4a2 2 0 0 0 0 4v3H3v-3a2 2 0 0 0 0-4z",
+  tag: "M3 12V4h8l10 10-8 8z M7.5 8h.01", gear: "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z M12 2v3 M12 19v3 M2 12h3 M19 12h3 M5 5l2 2 M17 17l2 2 M5 19l2-2 M17 7l2-2",
+  merge: "M7 8v8 M7 4a2 2 0 1 0 0 4 2 2 0 0 0 0-4z M7 16a2 2 0 1 0 0 4 2 2 0 0 0 0-4z M7 8c0 5 8 2 8 6 M17 14a2 2 0 1 0 0 4 2 2 0 0 0 0-4z",
+  refresh: "M20 11a8 8 0 1 0-2 6 M20 5v6h-6", spark: "M12 3l2 6 6 2-6 2-2 6-2-6-6-2 6-2z", board: "M3 4h8v8H3z M13 4h8v5h-8z M13 11h8v9h-8z M3 14h8v6H3z",
+  clock: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z M12 7v5l3 2", plus: "M12 5v14 M5 12h14", swap: "M4 8h14l-4-4 M20 16H6l4 4", minus: "M5 12h14", pen: "M4 20l1-5L16 4l4 4L9 19z",
+  warn: "M12 3l10 18H2z M12 10v5 M12 18h.01", out: "M14 4h6v6 M20 4L10 14 M18 14v6H4V6h6", question: "M9 9a3 3 0 1 1 4 3c-1 .5-1 1-1 2 M12 18h.01",
+  flag: "M5 21V4h13l-3 4 3 4H5", copy: "M9 9h11v11H9z M5 15H4V4h11v1",
+};
+const ASK = { review: ["eye", "Review"], answer: ["bubble", "Answer"], approve: ["check", "Approve"], fix: ["wrench", "Fix"], look: ["bell", "Look"] };
+const CHANGE = { new: "plus", changed: "swap", gone: "minus", fixed: "check" };
+const VERDICT = { fix: ["wrench", "Fix is ready"], reply: ["bubble", "Reply is ready"], discuss: ["question", "You decide"] };
+
+// ---- small helpers -----------------------------------------------------
 
 function el(tag, props = {}, ...children) {
   const node = document.createElement(tag);
   for (const [name, value] of Object.entries(props)) {
+    if (value === undefined || value === null) continue;
     if (name.startsWith("on")) node.addEventListener(name.slice(2), value);
-    else if (name in node && name !== "list") node[name] = value;
+    else if (name in node) node[name] = value;
     else node.setAttribute(name, value);
   }
-  node.append(...children.filter((c) => c != null && c !== false));
+  node.append(...children.filter((c) => c !== null && c !== undefined && c !== false));
   return node;
+}
+
+function icon(name) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  for (const part of (ICONS[name] ?? ICONS.bell).split(/ (?=M)/)) {
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("d", part);
+    svg.append(path);
+  }
+  return svg;
+}
+
+function avatar(name, small = false) {
+  const label = String(name ?? "?");
+  const node = el("span", { className: small ? "avatar small" : "avatar", title: label }, label.replace(/[^a-z0-9]/gi, "").slice(0, 2).toUpperCase() || "?");
+  node.style.setProperty("--hue", [...label].reduce((sum, c) => (sum * 31 + c.charCodeAt(0)) % 360, 7));
+  return node;
+}
+
+function ring(person) {
+  const node = el("span", { className: "ring" }, avatar(person.name));
+  // Full after three days.
+  node.style.setProperty("--part", Math.min(100, Math.round((hours(person.since) / 72) * 100)));
+  return node;
+}
+
+const hours = (at) => Math.max(0, (Date.now() - Date.parse(at)) / 3_600_000) || 0;
+const ago = (at) => (hours(at) < 1 ? "now" : hours(at) < 24 ? `${Math.round(hours(at))}h` : `${Math.round(hours(at) / 24)}d`);
+const size = (n) => n && el("span", { className: "size", role: "img", "aria-label": `Effort ${n} of 3`, title: ["", "Two minutes", "Ten minutes", "Longer"][n] },
+  ...[1, 2, 3].map((i) => el("i", { className: i <= n ? "on" : "" })));
+const iconButton = (name, label, onclick, extra = {}) => el("button", { className: "icon-button", "aria-label": label, title: label, onclick, ...extra }, icon(name));
+const web = (url) => (/^https:\/\//.test(url ?? "") ? url : null);
+const headline = (item) => item.card?.headline ?? item.title;
+
+function link(item, text, primary) {
+  return web(item.url) && el("a", {
+    className: primary ? "button main" : "button", href: item.url, target: "_blank", rel: "noreferrer noopener",
+    onclick: () => void command("open", { key: item.key }).catch(() => {}),
+  }, icon("out"), text);
 }
 
 async function call(path, body) {
@@ -38,23 +89,36 @@ async function call(path, body) {
     body: body ? JSON.stringify(body) : undefined,
   });
   const json = await response.json();
+  // The server was restarted: get the new page.
+  if (response.status === 403) location.reload();
   if (!response.ok) throw new Error(json.error);
   return json;
 }
-
 const command = (name, input = {}) => call("/command", { name, ...input });
 
-// With a canvas the prompt goes straight into the chat. Otherwise you paste it there.
-const PROMPTS = {
-  review: ({ key }) => `Use the inbox-review skill for ${key}.`,
-  teach: ({ text }) => `Use the inbox-teach skill. I want: ${text.trim()}`,
-  sweep: () => "Use the inbox-sweep skill.",
-};
-const SENT = chat ? "Sent to the chat." : "Prompt copied. Paste it in the chat.";
+// Runs one action. Says something only when there is something to say.
+async function act(work, done = "", undo = null) {
+  try {
+    const result = await work();
+    await load(true);
+    if (result?.ok === false) toast(result.reason);
+    else if (done) toast(done, undo ? () => undo(result) : null);
+    return result;
+  } catch (error) {
+    await load(true);
+    toast(error.message);
+    return { ok: false };
+  }
+}
 
-async function ask(kind, input = {}) {
-  if (chat) await command("ask", { kind, ...input });
-  else await copy(PROMPTS[kind](input));
+function toast(text, undo = null) {
+  clearTimeout(toastTimer);
+  const box = $("toast");
+  box.replaceChildren(text, ...(undo ? [el("button", { onclick: () => { box.hidden = true; undo(); } }, "Undo")] : []));
+  // An open dialog covers the page, so the message has to live inside it.
+  (sheet.open ? sheet : document.body).append(box);
+  box.hidden = false;
+  toastTimer = setTimeout(() => (box.hidden = true), undo ? 8000 : 5000);
 }
 
 async function copy(text) {
@@ -65,305 +129,406 @@ async function copy(text) {
   }
 }
 
-async function run(work, message = "") {
-  if (busy) return;
-  busy = true;
-  status.textContent = "Working...";
-  let note = message;
-  try {
-    const result = await work();
-    if (result?.ok === false) note = result.reason;
-    else if (result?.warning) note = result.warning;
-  } catch (error) {
-    note = error.message;
-  }
-  busy = false;
-  await load(true);
-  if (note) status.textContent = note;
-}
+// ---- loading -----------------------------------------------------------
 
 async function load(force = false) {
   try {
-    const next = await call("/state");
-    const text = JSON.stringify(next);
-    state = next;
-    if (force || text !== shown) {
-      shown = text;
-      // Never redraw while something is being typed or filled in.
-      const typing = main.contains(document.activeElement) && document.activeElement.matches("input, select, textarea");
-      if (force || (!typing && !teaching.size && view !== "settings")) draw();
-    }
-    if (!busy) status.textContent = state.lastRefresh ? `Updated ${ago(state.lastRefresh)}` : "Loading...";
+    state = await call("/state");
   } catch (error) {
-    status.textContent = error.message;
+    $("error").hidden = false;
+    $("error").textContent = error.message;
+    return;
   }
+  const text = JSON.stringify(state);
+  if (!force && text === shown) return;
+  shown = text;
+  const typing = document.activeElement?.matches("input:not([type=checkbox]), textarea");
+  // Never redraw what you are filling in.
+  if (view !== "settings" && !(typing && main.contains(document.activeElement))) draw();
+  if (sheet.open && !(typing && sheet.contains(document.activeElement))) drawSheet();
+  drawWork();
 }
 
-function ago(value) {
-  const minutes = Math.round((Date.now() - new Date(value)) / 60000);
-  if (minutes < 1) return "just now";
-  if (minutes < 60) return `${minutes}m ago`;
-  if (minutes < 60 * 48) return `${Math.round(minutes / 60)}h ago`;
-  return `${Math.round(minutes / 1440)}d ago`;
-}
-
-function safeLink(url, label, key) {
-  if (!/^https:\/\//.test(url ?? "")) return el("strong", {}, label);
-  return el("a", { href: url, target: "_blank", rel: "noreferrer noopener", onclick: () => key && command("open", { key }).catch(() => {}) }, label);
+function drawWork() {
+  const { active, failed } = state.jobs;
+  const label = { prepare: "Preparing", remarks: "Checking remarks", learn: "Learning" }[active[0]?.kind];
+  $("work").replaceChildren(...(label ? [el("span", { className: "pulse" }), label] : state.demo ? ["Pretend data"] : []));
+  const problem = state.error ?? failed[0] ?? state.notifyError;
+  $("error").hidden = !problem;
+  $("error").textContent = problem ?? "";
+  document.title = waitingNow().length ? `(${waitingNow().length}) Inbox` : "Inbox";
 }
 
 function draw() {
-  const focused = document.activeElement?.closest?.(".item")?.dataset.key;
   const scroll = window.scrollY;
-  banner.hidden = !state.error && !state.demo;
-  banner.className = state.error ? "error" : "";
-  banner.textContent = state.error ? `${state.error} Nothing was cleared automatically.` : "This is pretend data. Add your host under Settings to connect.";
-  main.replaceChildren(...{ inbox: drawInbox, rules: drawRules, log: drawLog, settings: drawSettings }[view]());
-  if (focused) main.querySelector(`[data-key="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
+  const focus = main.contains(document.activeElement) ? document.activeElement.closest("[data-key]")?.dataset.key : null;
+  for (const b of document.querySelectorAll("#nav button")) b.setAttribute("aria-pressed", String(b.dataset.view === view));
+  main.replaceChildren(...{ board: drawBoard, rules: drawRules, log: drawLog, settings: drawSettings }[view]().filter(Boolean));
+  if (focus) main.querySelector(`[data-key="${CSS.escape(focus)}"]`)?.focus({ preventScroll: true });
   window.scrollTo(0, scroll);
 }
 
-// ---- inbox -------------------------------------------------------------
+const title = (name, n = 0) => el("h2", {}, name, n > 0 && el("span", { className: "n" }, String(n)));
 
-function drawInbox() {
-  const out = drawSuggestions();
-  for (const [id, title, empty] of SECTIONS) {
-    const items = state.sections[id];
-    if (id === "hidden" && !items.length) continue;
-    const clearAll = id === "hidden" && el("button", {
-      onclick: () => run(async () => {
-        for (const item of items.filter((i) => i.hasThread)) await command("act", { key: item.key, action: item.rule.action });
-      }),
-    }, `Clear all ${items.length}`);
-    out.push(el("section", { className: id }, el("h2", {}, title, el("span", { className: "count" }, String(items.length)), clearAll),
-      ...(items.length ? items.map(drawItem) : [el("p", { className: "empty" }, empty)])));
+// ---- board -------------------------------------------------------------
+
+function drawBoard() {
+  const { waiting, mine, rest, hidden } = state;
+  return [
+    title("Waiting for you", waitingNow().length),
+    waiting.length ? el("div", { className: "tiles" }, ...waiting.map(drawTile)) : el("div", { className: "calm" }, icon("check"), "Nobody is waiting."),
+    mine.length > 0 && title("Your delivery", mine.length),
+    mine.length > 0 && el("div", { className: "tracks" }, ...mine.map(drawTrack)),
+    (rest.length > 0 || hidden.length > 0 || state.skipped > 0 || ideas() > 0) && title("The rest", rest.length),
+    el("div", { className: "piles" }, ...drawPiles()),
+  ];
+}
+
+const waitingNow = () => state.waiting.filter((i) => !i.parked);
+const preparing = (item) => state.jobs.active.some((j) => j.kind === "prepare") && !item.card && item.number;
+
+function drawTile(item) {
+  const [name, label] = ASK[item.card?.ask ?? item.ask] ?? ASK.look;
+  return el("button", {
+    className: `tile${preparing(item) ? " preparing" : ""}${item.parked ? " parked" : ""}`, "data-key": item.key, onclick: () => show("item", item.key),
+    "aria-label": `${label}: ${headline(item)}, ${item.person.name ?? ""} waits ${ago(item.person.since)}`,
+  },
+  el("span", { className: "top" }, ring(item.person), icon(name)),
+  el("span", { className: "head" }, headline(item)),
+  el("span", { className: "foot" }, `${item.repo.split("/")[1]} · ${ago(item.person.since)}`, item.card?.doubts.length > 0 && icon("warn"), size(item.card?.size)));
+}
+
+// Four stops: written, checks, review, merge.
+function stops(item) {
+  if (item.lane === "draft") return ["now", "", "", ""];
+  const checks = item.ci === "failed" ? "bad" : item.ci === "pending" ? "now" : "done";
+  const review = item.reviewDecision === "CHANGES_REQUESTED" || item.feedback ? "bad" : item.reviewDecision === "APPROVED" ? "done" : "now";
+  return ["done", checks, review, item.mergeable === "CONFLICTING" ? "bad" : item.lane === "ready" ? "now" : ""];
+}
+
+function drawTrack(item) {
+  const names = ["Written", "Checks", "Review", "Merge"];
+  const pictures = ["pen", "gear", "eye", "merge"];
+  const list = stops(item);
+  return el("button", { className: "track", "data-key": item.key, onclick: () => show("item", item.key) },
+    el("span", { className: "head" }, headline(item)),
+    el("span", { className: "line", role: "img", "aria-label": list.map((s, i) => `${names[i]}: ${{ done: "done", now: "now", bad: "needs you" }[s] ?? "later"}`).join(", ") },
+      ...list.map((s, i) => el("span", { className: `stop ${s}`, title: names[i] }, icon(s === "done" ? "check" : pictures[i])))),
+    el("span", { className: "who" }, ...blockers(item)));
+}
+
+function blockers(item) {
+  if (item.lane === "act") {
+    const n = item.remarks?.filter((r) => !r.used).length;
+    return [el("span", { className: "badge" }, icon("wrench"), n ? String(n) : "")];
+  }
+  if (item.lane === "ready") return [el("span", { className: "badge ok" }, icon("check"))];
+  return item.waiting.slice(0, 2).flatMap((w) => [avatar(w.name, true), w.days ? `${w.days}d` : ""]);
+}
+
+const ideas = () => state.proposals.length + state.suggestions.length;
+
+function piles(items) {
+  const map = new Map();
+  for (const item of items) {
+    if (!map.has(item.group.id)) map.set(item.group.id, { ...item.group, items: [] });
+    map.get(item.group.id).items.push(item);
+  }
+  return [...map.values()].sort((a, b) => b.items.length - a.items.length);
+}
+
+function drawPiles() {
+  const out = piles(state.rest).map((pile) => {
+    const loose = pile.items.filter((i) => !i.protected);
+    return el("span", { className: "pile" },
+      el("button", { onclick: () => show("pile", pile.id) }, icon(pile.icon), pile.name, pile.items.length > 1 && el("b", {}, String(pile.items.length))),
+      loose.length > 0 && el("button", { className: "x", "aria-label": `Don't care about ${pile.name}`, title: "Don't care", onclick: () => skip(loose) }, icon("x")));
+  });
+  if (state.hidden.length) {
+    out.push(el("span", { className: "pile" },
+      el("button", { onclick: () => show("hidden", "") }, icon("flag"), "By your rules", el("b", {}, String(state.hidden.length))),
+      el("button", { className: "x", "aria-label": "Clear what your rules match", title: "Clear", onclick: clearHidden }, icon("x"))));
+  }
+  if (ideas()) out.push(el("button", { className: "spark", onclick: () => show("ideas", "") }, icon("spark"), `${ideas()} idea${ideas() === 1 ? "" : "s"}`));
+  if (state.skipped) {
+    const busy = state.jobs.active.some((j) => j.kind === "learn");
+    out.push(el("button", { className: "spark", disabled: busy, title: "AI looks for patterns in what you clicked away", onclick: learn }, icon("spark"), busy ? "Learning" : `Learn from ${state.skipped}`));
   }
   return out;
 }
 
-function drawSuggestions() {
-  const out = [];
-  for (const p of state.proposals) {
-    out.push(card(`AI proposes: ${p.rule.name}`, `${p.why} It would ${VERBS[p.rule.action]} items when ${describe(p.rule.when)}.`, p.rule.action,
-      (accept, auto) => command("proposal", { id: p.id, accept, auto })));
+const undoSkip = (result) => act(() => command("undo", { ids: result.ids }));
+const skip = (items) => act(() => command("skip", { keys: items.map((i) => i.key) }), items.length > 1 ? `${items.length} gone` : "Gone", undoSkip);
+
+async function learn() {
+  const started = act(() => command("learn"));
+  setTimeout(() => load(), 300);
+  const result = await started;
+  if (result?.added) show("ideas", "");
+}
+
+const clearHidden = () => act(async () => {
+  for (const item of state.hidden.filter((i) => i.hasThread)) await command("act", { key: item.key, action: item.rule.action });
+}, "Cleared");
+
+// ---- sheet: one thing at a time ----------------------------------------
+
+function show(kind, key) {
+  open = { kind, key };
+  unfolded.clear();
+  drawSheet();
+  if (open && !sheet.open) sheet.showModal();
+}
+
+function drawSheet() {
+  const body = open && { item: itemSheet, pile: pileSheet, hidden: hiddenSheet, ideas: ideasSheet }[open.kind](open.key);
+  if (body) {
+    const box = $("toast");
+    sheet.replaceChildren(el("div", { className: "sheet" }, ...body.filter(Boolean)), box.hidden ? "" : box);
+    if (box.hidden) document.body.append(box);
+  } else {
+    open = null;
+    sheet.close();
   }
-  for (const s of state.suggestions) {
-    out.push(card(`You cleared ${s.count} of these by hand: ${s.label}`, `Make it a rule? It would ${VERBS[s.action]} them.`, s.action,
-      (accept, auto) => command("suggestion", { id: s.id, accept, auto })));
-  }
-  return out;
 }
 
-function card(title, text, action, answer) {
-  const clears = action === "done" || action === "unsubscribe";
-  return el("div", { className: "card" }, el("strong", {}, title), el("div", { className: "why" }, text),
-    el("div", { className: "row" },
-      el("button", { className: "main", onclick: () => run(() => answer(true, false)) }, clears ? "Yes, preview only" : "Yes"),
-      clears && el("button", { onclick: () => run(() => answer(true, true)) }, "Yes, clear automatically"),
-      el("button", { onclick: () => run(() => answer(false, false)) }, "No")));
+const top = (...left) => el("div", { className: "sheet-top" }, ...left, iconButton("x", "Close", () => sheet.close(), { className: "icon-button close" }));
+
+function itemSheet(key) {
+  const item = [...state.waiting, ...state.mine, ...state.rest].find((i) => i.key === key);
+  if (!item) return null;
+  return item.mine ? mineSheet(item) : otherSheet(item);
 }
 
-function drawItem(item) {
-  const human = item.changes.filter((c) => c.human && c.text).length;
-  const summary = summarize(item, human);
-  const isPr = item.type === "PullRequest" && item.number;
-  const button = (label, action, title) => el("button", { title, onclick: action }, label);
-  return el("article", { className: "item", tabIndex: 0, "data-key": item.key, "aria-label": item.title },
-    el("div", { className: "head" },
-      el("span", { className: "ref" }, item.number ? `${item.repo}#${item.number}` : item.repo), safeLink(item.url, item.title, item.key)),
-    el("div", { className: "why" }, item.why,
-      item.author && !item.mine ? ` · by ${item.author}` : "", ` · ${ago(item.updatedAt)}`,
-      item.pinned ? " · brought back" : "", item.hasThread && !item.unread ? " · read on GitHub" : ""),
-    summary && el("div", { className: "changed" }, el("strong", {}, item.since ? "Since you last looked: " : "Recently: "), summary),
-    el("div", { className: "actions" },
-      isPr && !item.mine && button("Review brief", () => run(() => ask("review", { key: item.key }), SENT), chat ? "Ask for a brief in the chat" : "Copy a prompt for a brief"),
-      item.waiting.length > 0 && button("Copy nudge", () => nudge(item), "Copy a message for the reviewers"),
-      (item.hasThread || item.pinned || item.review === "team") && button("Done", () => clear(item, "done"), "Done (e)"),
-      item.hasThread && button("Unsubscribe", () => clear(item, "unsubscribe"), "Unsubscribe (u)"),
-      button("Teach", () => toggle(teaching, item.key), "Make a rule from this (t)"),
-      item.changes.length > 0 && button(expanded.has(item.key) ? "Less" : "Details", () => toggle(expanded, item.key), "Show what changed (Enter)")),
-    expanded.has(item.key) && el("ul", { className: "details" }, ...item.changes.map((c) => el("li", {},
-      el("strong", {}, c.who ?? ""), ` ${c.kind} `, el("span", { className: "why" }, c.at ? ago(c.at) : ""),
-      c.text && el("div", { className: "quote" }, c.text)))),
-    item.proposal && el("div", { className: "proposal" }, `AI suggests ${item.proposal.action}: ${item.proposal.why}`,
-      el("div", { className: "row" },
-        el("button", { className: "main", onclick: () => run(() => command("proposal", { id: item.proposal.id, accept: true })) }, "Accept"),
-        el("button", { onclick: () => run(() => command("proposal", { id: item.proposal.id, accept: false })) }, "No"))),
-    teaching.has(item.key) && drawTeach(item));
+function otherSheet(item) {
+  const card = item.card;
+  const ask = card?.ask ?? item.ask;
+  const said = item.replied ?? item.changes.filter((c) => c.human && c.text).at(-1);
+  return [
+    top(ring(item.person), el("span", {}, `${item.person.name ?? ""} · ${ago(item.person.since)}`), size(card?.size)),
+    el("h3", {}, headline(item)),
+    card && el("ul", { className: "chips" },
+      ...card.doubts.map((d) => el("li", { className: "doubt" }, icon("warn"), el("span", {}, d))),
+      ...card.changes.map((c) => el("li", { className: c.kind }, icon(CHANGE[c.kind]), el("span", {}, c.text)))),
+    !card && said && el("ul", { className: "chips" }, el("li", {}, icon("bubble"), el("span", {}, said.text.slice(0, 140)))),
+    ask === "answer" && replyBox(item.key, card?.reply ?? ""),
+    el("div", { className: "buttons" },
+      ask === "answer" ? copyAndOpen(item, () => drafts.get(item.key) ?? card?.reply ?? "", item.url) : link(item, ASK[ask]?.[1] ?? "Open", true),
+      (item.hasThread || item.pinned || item.review === "team") && el("button", { className: "button", onclick: () => finish(item) }, icon("check"), "Done"),
+      !item.protected && el("button", { className: "button quiet", title: "Don't care", "aria-label": "Don't care", onclick: () => next(item, () => skip([item])) }, icon("x"))),
+  ];
 }
 
-function summarize(item, human) {
-  const commits = item.changes.filter((c) => c.kind.startsWith("commit:")).length;
-  const other = item.changes.filter((c) => !c.kind.startsWith("commit:") && c.kind !== "commented").map((c) => `${c.who ?? "someone"} ${c.kind}`);
-  const talk = item.changes.filter((c) => c.kind === "commented");
-  const parts = [
-    commits && `${commits} commit${commits === 1 ? "" : "s"}`,
-    talk.length && `${talk.length} comment${talk.length === 1 ? "" : "s"} by ${[...new Set(talk.map((c) => c.who))].join(", ")}`,
-    ...other.slice(0, 3),
+// Done moves straight on to the next person who waits.
+const finish = (item) => next(item, () => act(() => command("act", { key: item.key, action: "done" })));
+
+async function next(item, work) {
+  const queue = waitingNow();
+  const at = queue.findIndex((i) => i.key === item.key);
+  const following = at < 0 ? null : queue[at + 1]?.key ?? queue[at - 1]?.key;
+  const result = await work();
+  if (result?.ok === false) return;
+  if (following && state.waiting.some((i) => i.key === following)) show("item", following);
+  else sheet.close();
+}
+
+function replyBox(id, text) {
+  return el("textarea", { "aria-label": "Your reply", placeholder: "Your reply", value: drafts.get(id) ?? text, oninput: (e) => drafts.set(id, e.target.value) });
+}
+
+function copyAndOpen(item, text, url, primary = true) {
+  return web(url) && el("button", {
+    className: primary ? "button main" : "button",
+    onclick: async () => {
+      await copy(text());
+      window.open(url, "_blank", "noreferrer,noopener");
+      command("open", { key: item.key }).catch(() => {});
+      toast("Copied. Paste it there.");
+    },
+  }, icon("copy"), "Copy and open");
+}
+
+function mineSheet(item) {
+  const checking = state.jobs.active.some((j) => j.kind === "remarks" && j.key === item.key);
+  const facts = [
+    item.ci === "failed" && ["gone", "x", "Checks failed"],
+    item.mergeable === "CONFLICTING" && ["gone", "merge", "Merge conflict"],
+    ...(item.lane === "waiting" ? item.waiting.map((w) => ["changed", "clock", `${w.name}${w.days ? `, ${w.days}d` : ""}`]) : []),
   ].filter(Boolean);
-  const last = human && item.changes.filter((c) => c.human && c.text).at(-1).text.split("\n")[0].slice(0, 120);
-  return parts.length ? parts.join(" · ") + (last ? ` · "${last}"` : "") : "";
+  const nudge = `Hi ${item.waiting.map((w) => `@${w.name}`).join(" ")}, could you take a look at "${item.title}"? ${item.url}`;
+  const canNudge = item.lane === "waiting" && item.waiting.length > 0;
+  return [
+    top(icon("merge"), el("span", {}, `${item.repo.split("/")[1]} #${item.number}`)),
+    el("h3", {}, headline(item)),
+    facts.length > 0 && el("ul", { className: "chips" }, ...facts.map(([kind, name, text]) => el("li", { className: kind }, icon(name), el("span", {}, text)))),
+    checking && el("ul", { className: "chips" }, el("li", {}, el("span", { className: "pulse" }), el("span", {}, "AI is checking the remarks"))),
+    ...(item.remarks ?? []).map((r) => remarkRow(item, r)),
+    el("div", { className: "buttons" },
+      canNudge && el("button", { className: "button main", onclick: async () => { await copy(nudge); toast("Nudge copied."); } }, icon("bell"), "Nudge"),
+      link(item, item.lane === "ready" ? "Merge" : "Open", !canNudge && !item.remarks?.length),
+      workspaceLink(item),
+      item.hasThread && el("button", { className: "button", onclick: () => finish(item) }, icon("check"), "Seen")),
+  ];
 }
 
-function toggle(set, key) {
-  if (set.has(key)) set.delete(key);
-  else set.add(key);
-  draw();
+// Opens a new Agents session in the working copy, with the question filled in but not sent.
+function workspaceLink(item) {
+  if (!item.copy || !item.remarks?.some((r) => r.used)) return null;
+  const prompt = `Look at the uncommitted changes for PR ${item.key}. Check them, run the tests, and tell me if they are right. Do not push.`;
+  const plain = item.copy.replaceAll("\\", "/");
+  const folder = state.wsl ? `vscode-remote://wsl+${state.wsl}${plain}` : `file://${plain.startsWith("/") ? "" : "/"}${plain}`;
+  return el("a", { className: "button", href: `vscode://agents/new?prompt=${encodeURIComponent(prompt)}&workspace=${encodeURIComponent(folder)}` }, icon("pen"), "Work on it");
 }
 
-const clear = (item, action) => run(() => command("act", { key: item.key, action }));
-
-async function nudge(item) {
-  const names = item.waiting.map((w) => `@${w.name}`).join(" ");
-  const text = `Hi ${names}, could you take a look at "${item.title}"? ${item.url}`;
-  await copy(text);
-  status.textContent = "Nudge copied.";
-}
-
-function drawTeach(item) {
-  const name = `scope-${item.key}`;
-  const result = el("p", { className: "result", role: "status" });
-  const action = el("select", { "aria-label": "What to do" },
-    ...[["done", "Mark done"], ["unsubscribe", "Unsubscribe"], ["fyi", "Move to Good to know"], ["important", "Move to Needs you"]]
-      .map(([value, label]) => el("option", { value }, label)));
-  const auto = el("input", { type: "checkbox" });
-  const humans = el("input", { type: "checkbox" });
-  const scopes = item.candidates.map((c, i) => [c, el("input", { type: "radio", name, checked: i === 0 })]);
-  const chosen = () => scopes.find(([, input]) => input.checked)[0];
-  const rule = () => ({ name: chosen().label, when: chosen().when, action: action.value, auto: auto.checked, evenIfHumansComment: humans.checked });
-  const preview = async () => {
-    try {
-      const p = await command("preview", { rule: rule() });
-      const kept = p.now.filter((n) => n.kept).length;
-      result.textContent = `Matches ${p.now.length} now${kept ? `, ${kept} kept safe` : ""}. Matched ${p.past} you cleared before` +
-        (p.pastOpened ? `, ${p.pastOpened} of which you opened or brought back.` : ".");
-    } catch (error) {
-      result.textContent = error.message;
-    }
+function remarkRow(item, r) {
+  const id = `${item.key} ${r.id}`;
+  const [name, label] = r.used ? ["check", "Fix is in the working copy"] : VERDICT[r.verdict];
+  const isOpen = unfolded.has(id);
+  const fold = () => {
+    if (isOpen) unfolded.delete(id);
+    else unfolded.add(id);
+    drawSheet();
   };
-  for (const input of [action, humans, ...scopes.map(([, i]) => i)]) input.addEventListener("change", preview);
-  preview();
-  return el("div", { className: "teach" }, el("strong", {}, "For which ones?"),
-    ...scopes.map(([c, input]) => el("label", {}, input, el("span", {}, c.label))),
-    el("div", { className: "row" }, "Then", action),
-    el("label", {}, auto, el("span", {}, "Do it automatically (otherwise it only moves to a list you clear yourself)")),
-    el("label", {}, humans, el("span", {}, "Even when a person commented")),
-    result,
-    el("div", { className: "row" },
-      el("button", {
-        className: "main",
-        onclick: () => run(async () => {
-          await command("addRule", { rule: rule() });
-          teaching.delete(item.key);
-        }, "Rule saved."),
-      }, "Save rule"),
-      el("button", { onclick: () => toggle(teaching, item.key) }, "Cancel")));
+  const useFix = () => act(async () => {
+    const result = await command("useFix", { key: item.key, id: r.id });
+    return result.note ? { ok: false, reason: result.note } : result;
+  }, "Fix is in the working copy. Nothing was pushed.");
+  return el("div", { className: "remark" },
+    el("button", { "aria-expanded": String(isOpen), onclick: fold },
+      avatar(r.who, true), r.gist, el("span", { className: `mark ${r.used ? "used" : r.verdict}`, title: label, role: "img", "aria-label": label }, icon(name))),
+    isOpen && el("div", { className: "body" },
+      ...r.edits.map((e) => el("div", { className: "diff", title: e.file }, el("del", {}, e.find), el("ins", {}, e.replace))),
+      replyBox(id, r.reply),
+      el("div", { className: "buttons" },
+        r.edits.length > 0 && !r.used && el("button", { className: "button main", onclick: useFix }, icon("wrench"), "Use fix"),
+        copyAndOpen(item, () => drafts.get(id) ?? r.reply, r.url, r.used || !r.edits.length))));
 }
+
+function listSheet(items, name, picture) {
+  if (!items.length) return null;
+  return [
+    top(icon(picture), el("strong", {}, name)),
+    el("ul", { className: "orig" }, ...items.map((i) => el("li", {},
+      web(i.url)
+        ? el("a", { href: i.url, target: "_blank", rel: "noreferrer noopener", title: i.title, onclick: () => void command("open", { key: i.key }).catch(() => {}) }, i.title)
+        : i.title,
+      i.protected
+        ? iconButton("check", `Done with ${i.title}`, () => act(() => command("act", { key: i.key, action: "done" })))
+        : iconButton("x", `Don't care about ${i.title}`, () => skip([i]))))),
+  ];
+}
+
+function pileSheet(id) {
+  const pile = piles(state.rest).find((p) => p.id === id);
+  if (!pile) return null;
+  const loose = pile.items.filter((i) => !i.protected);
+  return [...listSheet(pile.items, pile.name, pile.icon),
+    loose.length > 1 && el("div", { className: "buttons" }, el("button", { className: "button main", onclick: () => { sheet.close(); skip(loose); } }, icon("x"), "Don't care"))];
+}
+
+const hiddenSheet = () => listSheet(state.hidden, "By your rules", "flag");
+
+function ideasSheet() {
+  if (!ideas()) return null;
+  const row = (name, when, catches, keeps, answer) => el("div", { className: "rule dialog-rule" },
+    icon("spark"), el("span", { className: "name" }, name),
+    el("span", { className: "facts" }, el("span", { className: "badge ok", title: "Would have caught" }, icon("check"), String(catches)),
+      keeps > 0 && el("span", { className: "badge", title: "Kept, because a person commented or it is protected" }, icon("eye"), String(keeps)), ...facts(when)),
+    el("span", { className: "end" },
+      el("button", { className: "button main", onclick: () => act(() => answer(true, true), "Learned") }, "Always"),
+      el("button", { className: "button", title: "Only put them in a pile", onclick: () => act(() => answer(true, false), "Learned") }, "Pile up"),
+      iconButton("x", "No", () => act(() => answer(false, false)))));
+  return [
+    top(icon("spark"), el("strong", {}, "Ideas")),
+    ...state.proposals.map((p) => row(p.rule.name, p.rule.when, p.catches, p.keeps, (accept, auto) => command("proposal", { id: p.id, accept, auto }))),
+    ...state.suggestions.map((s) => row(s.label, s.when, s.count, 0, (accept, auto) => command("suggestion", { id: s.id, accept, auto }))),
+  ];
+}
+
+const facts = (when) => Object.values(when).flat().map((v) => el("span", { className: "fact" }, v));
 
 // ---- other views -------------------------------------------------------
 
-const VERBS = { done: "mark as done", unsubscribe: "unsubscribe from", fyi: "move to Good to know", important: "move to Needs you" };
-const describe = (when) => Object.entries(when).map(([k, v]) => `${k} is ${Array.isArray(v) ? v.join(" or ") : v}`).join(", ");
-
 function drawRules() {
-  const out = [el("h2", {}, "Rules", el("span", { className: "count" }, String(state.rules.length)))];
-  if (!state.rules.length) out.push(el("p", { className: "empty" }, "No rules yet. Press Teach on an item, or type what you want above."));
-  for (const r of state.rules) {
-    const clears = r.action === "done" || r.action === "unsubscribe";
-    const box = (label, field) => el("label", {}, el("input", {
-      type: "checkbox", checked: r[field], onchange: (e) => run(() => command("updateRule", { id: r.id, patch: { [field]: e.target.checked } })),
-    }), ` ${label}`);
-    out.push(el("div", { className: "card" }, el("strong", {}, r.name),
-      el("div", { className: "why" }, `Action: ${VERBS[r.action]} when ${describe(r.when)}`),
-      el("div", { className: "why" }, `Matches ${r.now} now, cleared ${r.past} automatically. Added by ${r.createdBy}.`),
-      el("div", { className: "row" }, clears && box("Automatic", "auto"), clears && box("Even when a person commented", "evenIfHumansComment"),
-        el("button", { onclick: () => run(() => command("removeRule", { id: r.id })) }, "Delete"))));
-  }
-  return out;
+  return [title("Rules", state.rules.length),
+    !state.rules.length && el("p", {}, "Click things away, then let AI learn."),
+    ...state.rules.map((r) => {
+      const clears = r.action === "done" || r.action === "unsubscribe";
+      return el("div", { className: "rule" }, icon({ unsubscribe: "bell", done: "check", important: "flag", fyi: "eye" }[r.action]),
+        el("span", { className: "name" }, r.name),
+        el("span", { className: "end" }, r.past > 0 && el("span", { className: "badge ok", title: "Cleared so far" }, String(r.past)),
+          clears && el("input", {
+            type: "checkbox", className: "switch", checked: r.auto, "aria-label": `Clear automatically: ${r.name}`, title: "Clear automatically",
+            onchange: (e) => act(() => command("updateRule", { id: r.id, patch: { auto: e.target.checked } })),
+          }),
+          iconButton("x", `Delete ${r.name}`, () => act(() => command("removeRule", { id: r.id })))),
+        el("span", { className: "facts" }, ...facts(r.when)));
+    })];
 }
 
 function drawLog() {
-  const out = [el("h2", {}, "Cleared", el("span", { className: "count" }, "latest 60"))];
-  if (!state.log.length) out.push(el("p", { className: "empty" }, "Nothing was cleared yet."));
-  for (const e of state.log) {
-    out.push(el("article", { className: "item" },
-      el("div", { className: "head" }, safeLink(e.url, e.title, null)),
-      el("div", { className: "why" }, `${e.action} by ${e.by} · ${ago(e.at)}${e.why ? ` · ${e.why}` : ""}${e.restored ? " · brought back" : ""}`),
-      el("div", { className: "actions" }, e.canRestore && el("button", { onclick: () => run(() => command("restore", { id: e.id }), "Brought back.") }, "Bring back"))));
-  }
-  return out;
+  return [title("Cleared"), !state.log.length && el("p", {}, "Nothing yet."),
+    el("ul", { className: "orig" }, ...state.log.map((e) => el("li", {}, icon({ rule: "flag", ai: "spark" }[e.by] ?? (e.skip ? "x" : "check")),
+      web(e.url) ? el("a", { href: e.url, target: "_blank", rel: "noreferrer noopener" }, e.title) : e.title,
+      e.canRestore && iconButton("refresh", `Bring back ${e.title}`, () => act(() => command("restore", { id: e.id }), "Back")))))];
 }
 
 function drawSettings() {
   const s = state.settings;
+  const text = (name, hint) => el("input", { type: "text", value: s[name], placeholder: hint });
+  const toggle = (name) => el("input", { type: "checkbox", className: "switch", checked: s[name] });
   const inputs = {
-    host: el("input", { type: "text", value: s.host, placeholder: "github.example.com" }),
-    tokenVariable: el("input", { type: "text", value: s.tokenVariable, placeholder: "empty: use the gh login" }),
-    guidance: el("textarea", { value: s.guidance, placeholder: "I follow the reliability roadmap. Design releases rarely matter to me." }),
-    reviewPrompt: el("textarea", { value: s.reviewPrompt }),
-    maxAutoPerRefresh: el("input", { type: "number", min: 0, max: 200, value: s.maxAutoPerRefresh }),
-    rulesPaused: el("input", { type: "checkbox", checked: s.rulesPaused }),
-    aiActs: el("input", { type: "checkbox", checked: s.aiActs }),
+    host: text("host", "github.example.com"), aiProgram: text("aiProgram", "opencode"), aiModel: text("aiModel", "Default model"),
+    repoRoots: text("repoRoots", "~/workspace"), guidance: el("textarea", { value: s.guidance }), tokenVariable: text("tokenVariable", "Empty: your gh login"),
+    desktopNotifications: toggle("desktopNotifications"), rulesPaused: toggle("rulesPaused"),
   };
-  const field = (label, name, help) => el("label", { className: "field" }, el("span", {}, label), inputs[name], help && el("small", {}, help));
-  const save = () => run(() => command("settings", {
-    patch: Object.fromEntries(Object.entries(inputs).map(([name, i]) =>
-      [name, i.type === "checkbox" ? i.checked : i.type === "number" ? Number(i.value) : i.value.trim()])),
-  }), "Saved. Press Refresh to apply.");
-  return [el("h2", {}, "Settings"),
-    field("GitHub host", "host", "Leave empty for pretend data."),
-    field("Token variable", "tokenVariable", "Leave empty to use your gh login. Otherwise the name of an environment variable with a token."),
-    field("What you care about", "guidance", "Plain words. The AI reads this when it sorts."),
-    field("Review brief instructions", "reviewPrompt", "Paste your own review prompt here."),
-    field("Let AI clear items itself", "aiActs", "Off: it only suggests. Review requests, mentions, assignments and your own PRs are always kept."),
-    field("Pause automatic rules", "rulesPaused", "Rules still sort, but nothing is cleared by itself."),
-    field("Most items cleared per refresh", "maxAutoPerRefresh"),
-    el("button", { className: "main", onclick: save }, "Save")];
+  const field = (label, name) => el("label", { className: inputs[name].type === "checkbox" ? "field row" : "field" }, el("span", {}, label), inputs[name]);
+  const save = () => act(async () => {
+    await command("settings", { patch: Object.fromEntries(Object.entries(inputs).map(([n, i]) => [n, i.type === "checkbox" ? i.checked : i.value.trim()])) });
+    command("refresh").then(() => load()).catch(() => {});
+  }, "Saved");
+  return [title("Settings"),
+    field("GitHub host", "host"), field("AI program", "aiProgram"), field("AI model", "aiModel"), field("Folders with your repos", "repoRoots"),
+    field("What you care about", "guidance"), field("Token variable", "tokenVariable"), field("Desktop notifications", "desktopNotifications"), field("Pause rules", "rulesPaused"),
+    el("div", { className: "buttons" }, el("button", { className: "button main", onclick: save }, "Save"),
+      el("button", { className: "button", onclick: () => act(() => command("testNotification"), "Sent") }, icon("bell"), "Test notification"))];
 }
 
-// ---- events ------------------------------------------------------------
+// ---- start -------------------------------------------------------------
 
-for (const button of document.querySelectorAll("[data-view]")) {
-  button.addEventListener("click", () => {
-    view = button.dataset.view;
-    teaching.clear();
-    document.querySelectorAll("[data-view]").forEach((b) => b.setAttribute("aria-pressed", String(b === button)));
-    document.getElementById("teach").hidden = view === "settings" || view === "log";
-    if (state) draw();
-  });
+for (const [id, name, label] of [["board", "board", "Board"], ["rules", "flag", "Rules"], ["log", "clock", "Cleared"], ["settings", "gear", "Settings"]]) {
+  $("nav").append(iconButton(name, label, () => { view = id; if (state) draw(); }, { "data-view": id }));
 }
-document.getElementById("refresh").addEventListener("click", () => run(() => command("refresh")));
-document.getElementById("teach").addEventListener("submit", (event) => {
-  event.preventDefault();
-  const input = document.getElementById("teach-text");
-  if (!input.value.trim()) return;
-  run(async () => {
-    await ask("teach", { text: input.value });
-    input.value = "";
-  }, `${SENT} The proposed rule appears here for your approval.`);
+$("refresh").append(icon("refresh"));
+$("refresh").addEventListener("click", () => act(() => command("refresh")));
+sheet.addEventListener("close", () => {
+  // This event comes late: by then the next sheet may already be open.
+  if (sheet.open) return;
+  open = null;
+  document.body.append($("toast"));
 });
-document.getElementById("sweep").addEventListener("click", () => run(() => ask("sweep"), SENT));
-
-document.addEventListener("keydown", (event) => {
-  if (event.ctrlKey || event.metaKey || event.altKey || event.target.closest("input, select, textarea, button, a")) return;
-  const items = [...main.querySelectorAll(".item[data-key]")];
-  const at = items.indexOf(document.activeElement);
-  if (event.key === "j" || event.key === "k") {
-    items[Math.min(items.length - 1, Math.max(0, at + (event.key === "j" ? 1 : -1)))]?.focus();
-    event.preventDefault();
-    return;
-  }
-  const key = items[at]?.dataset.key;
-  const item = key && Object.values(state.sections).flat().find((i) => i.key === key);
+sheet.addEventListener("click", (event) => event.target === sheet && sheet.close());
+sheet.addEventListener("keydown", (event) => {
+  if (event.target.matches("input, textarea") || event.ctrlKey || event.metaKey || event.altKey || open?.kind !== "item") return;
+  const item = state.waiting.find((i) => i.key === open.key);
   if (!item) return;
-  const next = items[at + 1]?.dataset.key ?? items[at - 1]?.dataset.key;
-  const focusNext = () => next && main.querySelector(`[data-key="${CSS.escape(next)}"]`)?.focus();
-  if (event.key === "e" && (item.hasThread || item.pinned || item.review === "team")) clear(item, "done").then(focusNext);
-  else if (event.key === "u" && item.hasThread) clear(item, "unsubscribe").then(focusNext);
-  else if (event.key === "o") items[at].querySelector(".head a")?.click();
-  else if (event.key === "t") toggle(teaching, key);
-  else if (event.key === "Enter" && item.changes.length) toggle(expanded, key);
+  if (event.key === "e" && item.hasThread) finish(item);
+  if (event.key === "x" && !item.protected) next(item, () => skip([item]));
 });
+
+// A desktop notification opens the page at its item.
+function fromAddress() {
+  let key = "";
+  try {
+    key = decodeURIComponent(location.hash.slice(1));
+  } catch {
+    // Not one of our addresses.
+  }
+  if (key && state) show("item", key);
+  if (location.hash) history.replaceState(null, "", location.pathname);
+}
 
 await load(true);
-setInterval(() => !busy && load(), 4000);
+fromAddress();
+window.addEventListener("hashchange", () => load(true).then(fromAddress));
+setInterval(() => load(), 3000);

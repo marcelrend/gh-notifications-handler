@@ -1,79 +1,88 @@
-# GitHub inbox for the Agents window
+# GitHub inbox
 
-A panel next to your chats in VS Code's Agents window (`code --agents`). It ranks GitHub Enterprise notifications, review
-requests and your open PRs across all repos. Plain rules do the routine clearing. AI handles what rules cannot.
+A calm, visual page for GitHub Enterprise notifications, across all your repos. It runs on your own machine.
 
-No dependencies besides Node 18 or newer. Starts with pretend data.
+- **Waiting for you**: one tile per person who waits. Click it, act, and it moves on to the next one.
+- **Your delivery**: your own PRs as a line of four stops. Written, checks, review, merge.
+- **The rest**: piles. Click ✕ on what you do not care about, then let AI learn from it.
+
+No dependencies besides Node 18 or newer. It starts with pretend data.
 
 ## Install
 
-On the machine where your Agents sessions run (inside WSL if they run there):
+On the machine where your repos are:
 
 ```
 node install.mjs
+gh auth login --hostname github.example.com
 ```
 
-1. Start a new session and type `/inbox-open`, or run the `start` command the installer prints.
-2. Click the link. Localhost links open in the Agents window's own browser. Add it to that browser's favorites.
-3. In the panel, open Settings and enter your host.
-4. Log in once with GitHub CLI, on the machine where the server runs: `gh auth login --hostname github.example.com`.
-   The server reads the token from that login and never saves it.
+Run the `start` command the installer prints and open the link. Then fill in Settings:
 
-To use a token from an environment variable instead, enter its name under "Token variable" in Settings. It must be a classic
-token with `repo` and `read:org`. Restart the server after changing it (`stop`, then `start`).
-
-If the Agents window's browser is also turned off, the same link works in any browser.
-
-## How it works
-
-| Step | Who |
+| Setting | What |
 |---|---|
-| Fetching, ranking, "since you last looked", who a PR waits for | Code, every 2 minutes while the server runs |
-| Clearing what your rules match | Code. New rules only sort until you tick "Automatic" |
-| Turning your words into a rule | AI proposes, you approve in the panel |
-| Items no rule covers | AI suggests. It acts only if you turn on "Let AI clear items itself" |
-| Review brief | AI, with your own instructions from Settings |
+| GitHub host | For example `github.example.com` |
+| AI program | `opencode`, when it is installed and connected. Empty: everything works, without prepared cards |
+| Folders with your repos | Where your clones are, so AI can look into remarks on your PRs |
 
-Buttons that need AI copy a short prompt for you to paste into a chat. The skills run the local command line, so VS Code may
-ask you to approve `node .../cli.mjs`. What they propose appears in the panel within seconds.
+The token comes from the gh login and is never saved. If it lacks access to notifications:
+`gh auth refresh --hostname github.example.com --scopes notifications`.
 
-## Teaching it
+Updating: `git pull`, `node install.mjs`, then `stop` and `start`.
 
-- **Teach** on an item: pick how broad, see what it matches, save. No AI involved.
-- **Type it**: "Hide deploy PRs from shared-workflows". The chat proposes a rule.
-- **Just use it**: after you clear three similar items without opening them, it offers a rule.
-- **Judgement**: write what you care about in Settings.
+## What AI prepares
 
-Rules and settings are JSON in `~/.copilot/extension-data/github-inbox-triage`.
+AI never waits for you to ask. After each refresh the server asks it for data in a fixed shape, checks it, and cuts it to size.
+
+| For | It prepares |
+|---|---|
+| Each tile | A short headline, how much work, what behaves differently, where description and diff disagree, a draft answer |
+| Remarks on your PR | Per remark: a fix, a reply, or "you decide". It reads your repo in a separate copy |
+| Things you clicked away | Rules, when you click Learn. You choose Always, Pile up or ✕ |
+
+**Use fix** puts the change in a separate git worktree. Nothing is committed or pushed. **Copy and open** copies the reply and opens
+GitHub. Nothing is ever posted for you.
+
+## Desktop notifications
+
+On Linux, when someone starts waiting for you: a review request, a mention, or a reply to your comment. Your own PRs and the rest
+stay silent. The first load is silent, and more than three at once become one.
+
+- It needs `notify-send` (RHEL: `sudo dnf install libnotify`). Settings has a test button.
+- Start the server from your desktop session, so it can reach the desktop.
+- Clicking one opens the item, if your version of `notify-send` supports that.
+- A normal conversation has no threads. There, only the first person who writes after you counts as a reply to you.
 
 ## Safety
 
-- Rules and AI never clear: direct review requests, your open PRs, mentions, assignments, deployment approvals, security alerts.
-  This is checked in code, not in a prompt.
-- A rule keeps an item when a person commented, unless you tick otherwise.
-- Before clearing, it checks that nothing new came in. If loading partly fails, nothing is cleared automatically.
-- Everything cleared is under Cleared and can be brought back. GitHub cannot undo Done, so it returns to this panel only.
-- The server listens on 127.0.0.1 only. Commands take fixed codes, so text from GitHub never needs to be in a shell command.
-- An AI session with terminal access could still edit the JSON files, so keep terminal approvals on.
+- Rules and AI never clear: direct review requests, replies to you, your open PRs, mentions, assignments, deployment approvals,
+  security alerts. This is checked in code, not in a prompt.
+- A rule keeps an item when a person commented. Before clearing, it checks that nothing new came in. If loading partly fails,
+  nothing is cleared automatically.
+- Done on a personal review request keeps it, faded, because that person still waits.
+- Everything cleared is under Cleared and can be brought back. GitHub cannot undo Done, so it returns to this page only.
+- AI gets no tools, or only reading tools inside its own copy of the repo. It never gets your GitHub token.
+- The server listens on 127.0.0.1 only.
 
-## Optional automation
-
-Create a local automation in the Agents window, for example on weekday mornings, with the prompt "Use the inbox-sweep skill."
-
-## Canvas instead of browser
-
-Where canvases are allowed, `node install.mjs --canvas` also installs it as a canvas. Its buttons then talk to the chat directly.
-Turn on `chat.canvases.enabled` first. In VS Code 1.142 that setting also decides whether personal Copilot extensions load at all.
+The AI program gets PR descriptions, diffs, comments and, for remarks, your repo. Check that your company allows that.
 
 ## Known limits
 
-- GitHub's API lists unread items. Something you mark Done on the website stays here as "read on GitHub" until you clear it.
+- GitHub's API lists unread items. Something you mark Done on the website stays here until you clear it.
 - "Done" needs GitHub Enterprise Server 3.13 or newer.
+- The server must run for notifications to arrive. It looks every minute.
+
+## Inside VS Code
+
+The installer also adds skills for the Agents window: `/inbox-open`, `/inbox-sweep` (also as a local automation), `/inbox-teach` and
+`/inbox-review`. Where canvases are allowed, `node install.mjs --canvas` shows the same page as a canvas.
 
 ## Commands
 
 ```
 npm test        run the tests
-npm run demo    panel with pretend data in a browser
+npm run demo    pretend data on port 4173
 node extension/cli.mjs
 ```
+
+Rules and settings are JSON in `~/.copilot/extension-data/github-inbox-triage`.

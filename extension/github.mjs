@@ -234,13 +234,15 @@ export class GitHub {
     const valid = since && !Number.isNaN(Date.parse(since));
     const range = valid ? `last:40,since:${JSON.stringify(new Date(since).toISOString())}` : "last:5";
     const pr = type === "PullRequest";
+    const talk = "comments(last:30){nodes{author{login __typename} createdAt bodyText}}";
     const body = pr
-      ? `number title url state isDraft createdAt updatedAt reviewDecision mergeable author{login __typename}
+      ? `number title url state isDraft createdAt updatedAt reviewDecision mergeable author{login __typename} ${talk}
+         reviewThreads(last:30){nodes{isResolved comments(last:10){nodes{author{login __typename} createdAt bodyText}}}}
          labels(first:10){nodes{name}} reviewRequests(first:10){nodes{${REVIEWER}}}
          commits(last:1){nodes{commit{statusCheckRollup{state}}}}
          asked:timelineItems(last:20,itemTypes:[REVIEW_REQUESTED_EVENT]){nodes{...on ReviewRequestedEvent{createdAt ${REVIEWER}}}}
          tl:timelineItems(${range},itemTypes:[${PR_TYPES}]){nodes{${PR_EVENTS}}}`
-      : `number title url state createdAt updatedAt author{login __typename} labels(first:10){nodes{name}}
+      : `number title url state createdAt updatedAt author{login __typename} ${talk} labels(first:10){nodes{name}}
          tl:timelineItems(${range},itemTypes:[${ISSUE_TYPES}]){nodes{${ISSUE_EVENTS}}}`;
     const field = pr ? "pullRequest" : "issue";
     return `r${index}:repository(owner:${JSON.stringify(owner)},name:${JSON.stringify(name)}){node:${field}(number:${Number(number)}){${body}}}`;
@@ -277,10 +279,67 @@ export class GitHub {
       files: files.map((f) => ({ file: f.filename, status: f.status, added: f.additions, removed: f.deletions, patch: f.patch })),
     };
   }
+
+  // Open remarks by other people on one PR, newest word not yours.
+  async remarks(repo, number) {
+    const [owner, name] = repo.split("/");
+    const login = await this.viewer();
+    const data = await this.graphql(
+      `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){
+        reviewThreads(last:50){nodes{id isResolved path comments(first:30){nodes{author{login __typename} bodyText diffHunk url}}}}
+        comments(last:20){nodes{id author{login __typename} bodyText url}}
+        reviews(last:20){nodes{id state author{login __typename} bodyText url}}}}}`,
+      { owner, name, number: Number(number) },
+    );
+    return openRemarks(data.repository.pullRequest, login);
+  }
+}
+
+export function openRemarks(pr, login) {
+  const out = [];
+  for (const thread of pr.reviewThreads?.nodes ?? []) {
+    const comments = thread?.comments.nodes ?? [];
+    const last = comments.at(-1);
+    if (!last || thread.isResolved || last.author?.login === login || isBot(last.author)) continue;
+    out.push({
+      id: thread.id, who: last.author.login, path: thread.path, url: last.url, hunk: comments[0].diffHunk,
+      text: comments.map((c) => `${c.author?.login}: ${c.bodyText}`).join("\n"),
+    });
+  }
+  const comments = pr.comments?.nodes ?? [];
+  const mine = comments.findLastIndex((c) => c.author?.login === login);
+  for (const c of comments.slice(mine + 1)) {
+    if (c.bodyText && !isBot(c.author)) out.push({ id: c.id, who: c.author.login, url: c.url, text: c.bodyText });
+  }
+  for (const r of pr.reviews?.nodes ?? []) {
+    if (r.bodyText && r.state === "CHANGES_REQUESTED" && r.author?.login !== login && !isBot(r.author)) {
+      out.push({ id: r.id, who: r.author.login, url: r.url, text: r.bodyText });
+    }
+  }
+  return out;
 }
 
 const isBot = (actor) => !actor || actor.__typename === "Bot" || /\[bot\]$|-bot$/i.test(actor.login);
 const reviewerName = (r) => r?.login ?? r?.name ?? "someone";
+
+// The newest answer by a person to something you wrote. In a review thread that is any later comment.
+// A normal conversation has no threads, so there only the first person after you counts.
+function replyToYou(node, ref, login) {
+  const found = [];
+  const byMe = (c) => c?.author?.login === login;
+  for (const thread of node.reviewThreads?.nodes ?? []) {
+    if (!thread || thread.isResolved) continue;
+    const comments = thread.comments?.nodes ?? [];
+    const last = comments.findLast((c) => !isBot(c?.author));
+    if (last && !byMe(last) && comments.some(byMe)) found.push(last);
+  }
+  const people = (node.comments?.nodes ?? []).filter((c) => !isBot(c?.author));
+  const next = people[people.findLastIndex(byMe) + 1];
+  if (next && people.some(byMe)) found.push(next);
+  const since = ref.since ? Date.parse(ref.since) : 0;
+  const newest = found.filter((c) => Date.parse(c.createdAt) > since).sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)).at(-1);
+  return newest ? { who: newest.author.login, at: newest.createdAt, text: String(newest.bodyText ?? "").slice(0, 400) } : null;
+}
 
 export function detail(node, ref, login) {
   const mention = new RegExp(`(^|[^\\w-])@${login.replace(/[^\w-]/g, "\\$&")}(?![\\w-])`, "i");
@@ -319,6 +378,7 @@ export function detail(node, ref, login) {
     })),
     changes,
     mentioned,
+    replied: replyToYou(node, ref, login),
     detailsOk: true,
   };
 }

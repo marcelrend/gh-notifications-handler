@@ -4,7 +4,7 @@ description: Sort the GitHub inbox items that no rule covers, suggest what to cl
 ---
 
 1. Run `__CLI__ list`. If `error` is set, report it and stop.
-2. Look only at items in the `maybe` and `fyi` sections where `protected` is empty. Rules already handled the rest.
+2. Look only at items in the `rest` section where `protected` is empty. Rules already handled the rest.
 3. Use `guidance` and the existing rules to learn what the user cares about.
    - Clearly uninteresting: `__CLI__ decide KEY ACTION REASON`, for example `decide "acme/shop#501" done automated`.
      Actions: `done`, or `unsubscribe` when it will keep coming back.

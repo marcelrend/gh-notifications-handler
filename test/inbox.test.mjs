@@ -1,13 +1,18 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { FakeAi, OpenCode } from "../extension/ai.mjs";
+import { cleanRemarks, parseAnswer } from "../extension/cards.mjs";
 import { Engine } from "../extension/engine.mjs";
 import { FakeGitHub } from "../extension/fake.mjs";
-import { GitHub, detail, endpoints, findToken } from "../extension/github.mjs";
+import { GitHub, detail, endpoints, findToken, openRemarks } from "../extension/github.mjs";
+import { Jobs } from "../extension/jobs.mjs";
+import { Notifier } from "../extension/notify.mjs";
+import { Repos, remoteName } from "../extension/repos.mjs";
 import { candidates, classify, glob, matches, titlePattern, validateRule } from "../extension/rules.mjs";
 import { startServer } from "../extension/server.mjs";
 
@@ -19,7 +24,8 @@ async function setup(t) {
   await engine.refresh({ force: true });
   return { dir, gh, engine };
 }
-const keys = (snap, section) => snap.sections[section].map((i) => i.key);
+const keys = (snap, section) => snap[section].map((i) => i.key);
+const everything = (snap) => [...snap.waiting, ...snap.mine, ...snap.rest, ...snap.hidden];
 const DEPLOYS = { name: "Deploys", when: { author: "deployer[bot]" }, action: "done" };
 const ACCESS = { name: "Access requests", when: { repo: "acme/it-requests", label: "access-request" }, action: "unsubscribe" };
 
@@ -49,29 +55,36 @@ test("title patterns match their own title, also very long ones", () => {
   assert.equal(titlePattern("Deploy api v1.4.2 to prod"), "Deploy api v* to prod");
 });
 
-test("ranking puts people who wait first and finds your own PRs", async (t) => {
+test("people who wait come first, your own PRs are a separate lane", async (t) => {
   const { engine } = await setup(t);
   const snap = await engine.snapshot();
-  assert.equal(keys(snap, "needs")[0], "acme/payments#412");
-  assert.deepEqual(new Set(keys(snap, "needs")), new Set(["acme/payments#412", "acme/api#88", "acme/docs#57"]));
-  assert.deepEqual(new Set(keys(snap, "mine")), new Set(["acme/api#91", "acme/web#301", "acme/web#310"]));
-  const waiting = snap.sections.mine.find((i) => i.key === "acme/web#301");
-  assert.deepEqual(waiting.waiting, [{ name: "alex", days: 4 }]);
-  const review = snap.sections.needs[0];
-  assert.deepEqual(review.changes.map((c) => c.kind), ["commit: Cap retries at five", "commit: Add jitter", "commented"]);
+  assert.equal(keys(snap, "waiting")[0], "acme/payments#412");
+  assert.deepEqual(new Set(keys(snap, "waiting")), new Set(["acme/payments#412", "acme/docs#57", "acme/search#130", "acme/it-requests#2210", "acme/mobile#140"]));
+  assert.deepEqual(snap.mine.map((i) => [i.key, i.lane]), [["acme/api#91", "ready"], ["acme/api#88", "act"], ["acme/web#301", "waiting"], ["acme/web#310", "draft"]]);
+  assert.deepEqual(snap.mine[2].waiting, [{ name: "alex", days: 4 }]);
+  assert.equal(snap.waiting[0].person.name, "sam");
+  assert.deepEqual(snap.waiting[0].changes.map((c) => c.kind), ["commit: Cap retries at five", "commit: Add jitter", "commented"]);
+});
+
+test("looking at it on GitHub does not make it look handled", async (t) => {
+  const { engine, gh } = await setup(t);
+  await engine.opened("acme/docs#57");
+  for (const n of gh.threads.values()) n.thread.lastReadAt = new Date().toISOString();
+  await engine.refresh({ force: true });
+  assert.ok(keys(await engine.snapshot(), "waiting").includes("acme/docs#57"));
 });
 
 test("a preview rule clears nothing, an automatic one clears and logs", async (t) => {
   const { engine, gh } = await setup(t);
   const rule = await engine.addRule({ ...DEPLOYS });
   await engine.refresh({ force: true });
-  assert.equal((await engine.snapshot()).sections.hidden.length, 3);
+  assert.equal((await engine.snapshot()).hidden.length, 3);
   assert.equal(gh.calls.length, 0);
   await engine.updateRule(rule.id, { auto: true });
   await engine.refresh({ force: true });
   const snap = await engine.snapshot();
   assert.equal(gh.calls.filter(([name]) => name === "done").length, 3);
-  assert.equal(snap.sections.hidden.length, 0);
+  assert.equal(snap.hidden.length, 0);
   assert.equal(snap.rules[0].past, 3);
 });
 
@@ -81,7 +94,7 @@ test("a rule keeps items where a person commented", async (t) => {
   await engine.refresh({ force: true });
   const snap = await engine.snapshot();
   assert.equal(gh.calls.filter(([name]) => name === "unsubscribe").length, 3);
-  const kept = Object.values(snap.sections).flat().find((i) => i.key === "acme/it-requests#2210");
+  const kept = everything(snap).find((i) => i.key === "acme/it-requests#2210");
   assert.match(kept.why, /person commented/);
 });
 
@@ -90,7 +103,7 @@ test("neither rules nor AI can clear protected items", async (t) => {
   await engine.saveSettings({ aiActs: true });
   await engine.addRule({ name: "All", when: { repo: "acme/*" }, action: "done", auto: true, evenIfHumansComment: true });
   await engine.refresh({ force: true });
-  const left = Object.values((await engine.snapshot()).sections).flat().map((i) => i.key);
+  const left = everything(await engine.snapshot()).map((i) => i.key);
   for (const key of ["acme/payments#412", "acme/api#88", "acme/docs#57"]) {
     assert.ok(left.includes(key), key);
     const result = await engine.decide(key, "done", "boring");
@@ -136,12 +149,12 @@ test("clearing a review request keeps it, clearing others removes them, new acti
   await engine.act("acme/payments#412", "done", { by: "you" });
   await engine.act("acme/infra#77", "done", { by: "you" });
   await engine.refresh({ force: true });
-  let all = Object.values((await engine.snapshot()).sections).flat().map((i) => i.key);
+  let all = everything(await engine.snapshot()).map((i) => i.key);
   assert.ok(all.includes("acme/payments#412"));
   assert.ok(!all.includes("acme/infra#77"));
   gh.notify("acme/infra", 77, "PullRequest", "Move queue to new cluster", "subscribed", new Date(Date.now() + 5000).toISOString(), null, 1008);
   await engine.refresh({ force: true });
-  all = Object.values((await engine.snapshot()).sections).flat().map((i) => i.key);
+  all = everything(await engine.snapshot()).map((i) => i.key);
   assert.ok(all.includes("acme/infra#77"));
 });
 
@@ -152,7 +165,7 @@ test("an old notification that GitHub still lists does not come back", async (t)
   await engine.act("acme/infra#77", "done", { by: "you" });
   gh.threads.set(id, copy);
   await engine.refresh({ force: true });
-  assert.ok(!Object.values((await engine.snapshot()).sections).flat().some((i) => i.key === "acme/infra#77"));
+  assert.ok(!everything(await engine.snapshot()).some((i) => i.key === "acme/infra#77"));
 });
 
 test("bring back resubscribes and is safe from rules", async (t) => {
@@ -163,7 +176,7 @@ test("bring back resubscribes and is safe from rules", async (t) => {
   await engine.restore(entry.id);
   assert.equal(gh.calls.at(-1)[0], "resubscribe");
   await engine.refresh({ force: true });
-  assert.ok(keys(await engine.snapshot(), "maybe").includes(entry.key));
+  assert.ok(keys(await engine.snapshot(), "rest").includes(entry.key));
   await assert.rejects(engine.restore(entry.id));
 });
 
@@ -189,7 +202,7 @@ test("a failed search never clears or forgets anything", async (t) => {
   const result = await engine.refresh({ force: true });
   assert.equal(result.error, "search is down");
   assert.equal(gh.calls.length, 0);
-  assert.equal(keys(await engine.snapshot(), "mine").length, 3);
+  assert.equal(keys(await engine.snapshot(), "mine").length, 4);
 });
 
 test("a rule keeps items whose details are unknown", async (t) => {
@@ -311,7 +324,7 @@ test("review data flags a shortened diff", async (t) => {
 
 test("teach choices always match the item they came from", async (t) => {
   const { engine } = await setup(t);
-  for (const item of Object.values((await engine.snapshot()).sections).flat()) {
+  for (const item of everything(await engine.snapshot())) {
     for (const c of candidates(item)) {
       const rule = validateRule({ name: c.label, when: c.when, action: "fyi" });
       assert.ok(matches(rule, item), `${item.key}: ${c.label}`);
@@ -322,7 +335,7 @@ test("teach choices always match the item they came from", async (t) => {
 
 test("one taught deploy rule covers every caller repo", async (t) => {
   const { engine } = await setup(t);
-  const items = Object.values((await engine.snapshot()).sections).flat();
+  const items = everything(await engine.snapshot());
   const shop = items.find((i) => i.key === "acme/shop#501");
   const wide = candidates(shop).find((c) => c.label.includes("any acme repo") && c.when.title);
   assert.equal(wide.when.title, "Deploy shared-workflows v* to *");
@@ -369,39 +382,359 @@ test("the panel server starts once, answers and stops", async (t) => {
   await assert.rejects(fetch("http://127.0.0.1:4391/"));
 });
 
-test("without a canvas the panel says so and refuses chat commands", async (t) => {
-  const { engine } = await setup(t);
-  const server = await startServer({ engine });
-  t.after(() => server.close());
-  const page = await (await fetch(server.url)).text();
-  assert.match(page, /name="inbox-chat" content="no"/);
+// ---- AI work -----------------------------------------------------------
+
+async function withAi(t, answer) {
+  const base = await setup(t);
+  const asked = [];
+  const ai = { ask: async (prompt, options) => (asked.push({ prompt, options }), typeof answer === "function" ? answer(prompt) : answer) };
+  return { ...base, asked, jobs: new Jobs(base.engine, { ai }) };
+}
+
+test("AI prepares cards only for what waits, once per change", async (t) => {
+  const { engine, gh, jobs, asked } = await withAi(t, async (prompt) => new FakeAi().ask.call({ delay: 0 }, prompt));
+  await jobs.prepareAll();
+  let snap = await engine.snapshot();
+  assert.equal(snap.waiting[0].card.headline, "Webhooks now retry 5 times");
+  assert.deepEqual(snap.waiting[0].card.doubts, ["Text says 30 days, code says 14"]);
+  assert.ok(!asked.some((a) => a.prompt.includes("acme/infra#77")));
+  const count = asked.length;
+  await jobs.prepareAll();
+  assert.equal(asked.length, count);
+  gh.nodes.get("acme/payments#412").updatedAt = new Date(Date.now() + 1000).toISOString();
+  await engine.refresh({ force: true });
+  snap = await engine.snapshot();
+  assert.equal(snap.waiting.find((i) => i.key === "acme/payments#412").card, null);
+  await jobs.prepareAll();
+  assert.equal(asked.length, count + 1);
 });
 
-test("the token comes from the gh login", { skip: process.platform === "win32" }, async (t) => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "inbox-gh-"));
+test("AI text is cut to size and unknown keys are ignored", async (t) => {
+  const huge = "word ".repeat(400);
+  const { engine, jobs } = await withAi(t, JSON.stringify({
+    cards: [
+      { key: "acme/payments#412", headline: huge, ask: "merge now", size: 99, changes: Array(20).fill({ kind: "evil", text: huge }), doubts: Array(9).fill(huge) },
+      { key: "acme/other#1", headline: "x" },
+    ],
+  }));
+  await jobs.prepareAll();
+  const { card } = (await engine.snapshot()).waiting[0];
+  assert.ok(card.headline.length <= 44);
+  assert.equal(card.ask, null);
+  assert.equal(card.size, null);
+  assert.equal(card.changes.length, 3);
+  assert.ok(card.changes.every((c) => c.kind === "changed" && c.text.length <= 42));
+  assert.equal(card.doubts.length, 2);
+});
+
+test("a failing AI is reported, not retried forever, and the page still works", async (t) => {
+  let calls = 0;
+  const { engine, jobs } = await withAi(t, () => { calls += 1; throw new Error("no credit"); });
+  await jobs.prepareAll();
+  const first = calls;
+  await jobs.prepareAll();
+  assert.equal(calls, first);
+  assert.deepEqual(jobs.status().failed, ["no credit"]);
+  assert.equal((await engine.snapshot()).waiting.length, 5);
+});
+
+test("remarks on your PR come with a fix, a reply or a question", async (t) => {
+  const { engine, jobs } = await withAi(t, async (prompt) => new FakeAi().ask.call({ delay: 0 }, prompt));
+  await jobs.prepareAll();
+  const pr = (await engine.snapshot()).mine.find((i) => i.key === "acme/api#88");
+  assert.deepEqual(pr.remarks.map((r) => r.verdict), ["fix", "reply", "discuss"]);
+  assert.equal(pr.remarks[0].edits[0].file, "src/search/limits.ts");
+});
+
+test("a remark AI forgets stays visible, invented ones and outside paths are dropped", () => {
+  const known = [{ id: "a", who: "ann", url: "u", text: "Please rename" }, { id: "b", who: "bo", url: "u", text: "Why?" }];
+  const out = cleanRemarks([
+    { id: "a", gist: "Rename", verdict: "fix", edits: [{ file: "../x", find: "a", replace: "b" }, { file: ".git/config", find: "a", replace: "b" }] },
+    { id: "zzz", gist: "made up" },
+  ], known);
+  assert.deepEqual(out.map((r) => [r.id, r.verdict, r.edits.length]), [["a", "discuss", 0], ["b", "discuss", 0]]);
+});
+
+test("click away, learn, approve", async (t) => {
+  const { engine, gh, jobs } = await withAi(t, async (prompt) => {
+    assert.match(prompt, /JOB: learn/);
+    return JSON.stringify({
+      rules: [
+        { name: "Deploys", when: { label: "deploy" }, action: "done", auto: true, evenIfHumansComment: true },
+        { name: "Everything", when: { repo: "*" }, action: "done" },
+        { name: "Unrelated", when: { repo: "acme/never" }, action: "done" },
+        { name: "Sneaky", when: { label: "deploy" }, action: "important" },
+      ],
+    });
+  });
+  const skipped = await engine.skip(["acme/shop#501", "acme/billing#332", "acme/payments#412x"]);
+  assert.equal(skipped.ids.length, 2);
+  assert.equal((await engine.snapshot()).skipped, 2);
+  assert.deepEqual(await jobs.learn(), { ok: true, added: 1 });
+  const snap = await engine.snapshot();
+  assert.equal(snap.skipped, 0);
+  assert.equal(snap.rules.length, 0, "nothing is learned without your click");
+  assert.deepEqual([snap.proposals[0].rule.name, snap.proposals[0].catches, snap.proposals[0].rule.evenIfHumansComment], ["Deploys", 3, false]);
+  await engine.answerProposal(snap.proposals[0].id, true, { auto: true });
+  await engine.refresh({ force: true });
+  assert.ok(gh.calls.length >= 3);
+});
+
+test("undo brings skipped things back and they are not learned from", async (t) => {
+  const { engine } = await setup(t);
+  const { ids } = await engine.skip(["acme/shop#501"]);
+  await engine.restore(ids[0]);
+  assert.equal((await engine.snapshot()).skipped, 0);
+  assert.ok(keys(await engine.snapshot(), "rest").includes("acme/shop#501"));
+});
+
+test("AI answers are found in noisy output", () => {
+  assert.deepEqual(parseAnswer('thinking {x}\n<result>```json\n{"a":1}\n```</result>\nbye'), { a: 1 });
+  assert.deepEqual(parseAnswer('{"a":2}'), { a: 2 });
+  assert.throws(() => parseAnswer("sorry"), /no usable answer/);
+  assert.throws(() => parseAnswer("<result>{bad}</result>"), /damaged/);
+});
+
+test("open remarks skip resolved threads, bots and where you had the last word", () => {
+  const user = (login, __typename = "User") => ({ login, __typename });
+  const thread = (id, isResolved, ...who) => ({ id, isResolved, path: "a.ts", comments: { nodes: who.map((w) => ({ author: user(w), bodyText: "t", url: "u", diffHunk: "h" })) } });
+  const out = openRemarks({
+    reviewThreads: { nodes: [thread("t1", false, "ann"), thread("t2", true, "ann"), thread("t3", false, "ann", "me"), thread("t4", false, "ci-bot")] },
+    comments: { nodes: [{ id: "c1", author: user("ann"), bodyText: "old", url: "u" }, { id: "c2", author: user("me"), bodyText: "ok", url: "u" }, { id: "c3", author: user("bo"), bodyText: "new", url: "u" }] },
+    reviews: { nodes: [{ id: "r1", state: "CHANGES_REQUESTED", author: user("ann"), bodyText: "no", url: "u" }] },
+  }, "me");
+  assert.deepEqual(out.map((r) => r.id), ["t1", "c3", "r1"]);
+});
+
+test("opencode runs locked down, without GitHub tokens", { skip: process.platform === "win32" }, async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "inbox-oc-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const gh = path.join(dir, "gh");
-  const script = async (text) => {
-    await writeFile(gh, `#!/bin/sh\n${text}\n`);
-    await chmod(gh, 0o755);
+  const program = path.join(dir, "opencode");
+  const script = async (version) => {
+    await writeFile(program, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo ${version}; exit; fi\necho "args=$1 $2 $3 token=[$GH_TOKEN$GH_INBOX_TOKEN]"; cat opencode.json\n`);
+    await chmod(program, 0o755);
   };
-  await script('echo "$1 $2 $3 $4 [$GH_ENTERPRISE_TOKEN$GH_TOKEN]"');
-  process.env.GH_ENTERPRISE_TOKEN = "stale";
-  t.after(() => delete process.env.GH_ENTERPRISE_TOKEN);
-  assert.equal(await findToken("github.example.com", "", [path.join(dir, "missing"), gh]), "auth token --hostname github.example.com []");
-
-  await script("echo from-login");
-  assert.equal(await findToken("github.example.com", "GH_INBOX_TOKEN", [gh]), "from-login");
-  await script('echo "no oauth token found for github.example.com" >&2; exit 1');
-  await assert.rejects(findToken("github.example.com", "", [gh]), /no oauth token found.*gh auth login --hostname github\.example\.com/);
-  await assert.rejects(findToken("github.example.com", "", [path.join(dir, "missing")]), /gh program was not found/);
-  await assert.rejects(findToken("github.example.com", "NOT_SET_ANYWHERE", [gh]), /NOT_SET_ANYWHERE is not set/);
+  process.env.GH_TOKEN = "secret";
+  t.after(() => delete process.env.GH_TOKEN);
+  await script("1.4.2");
+  const one = await new OpenCode({ program, model: "p/m", root: dir }).ask('say "$(id)"');
+  assert.match(one, /args=run --model p\/m token=\[\]/);
+  assert.match(one, /"\*": "deny"/);
+  assert.ok(!one.includes('"read"'));
+  await script("2.0.1");
+  const two = await new OpenCode({ program, root: dir }).ask("x", { dir: path.join(dir, "job") });
+  const config = JSON.parse(two.slice(two.indexOf("{")));
+  assert.deepEqual(config.permissions[0], { action: "*", resource: "*", effect: "deny" });
+  assert.ok(!config.permissions.some((p) => ["edit", "shell"].includes(p.action) && p.effect === "allow"));
+  await assert.rejects(new OpenCode({ program: path.join(dir, "nope"), root: dir }).ask("x"), /was not found/);
 });
 
-test("an empty token variable can be saved", async (t) => {
+test("fixes go into a separate working copy, all or nothing", { skip: process.platform === "win32" }, async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "inbox-git-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const git = (cwd, ...args) => new Promise((resolve, reject) =>
+    execFile("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "protocol.file.allow=always", ...args], { cwd }, (e, out) => (e ? reject(e) : resolve(out))));
+  const origin = path.join(dir, "origin");
+  await git(dir, "init", "-q", "-b", "main", origin);
+  await writeFile(path.join(origin, "a.ts"), "one\ntwo\n");
+  await git(origin, "add", ".");
+  await git(origin, "commit", "-qm", "x");
+  await git(origin, "update-ref", "refs/pull/88/head", "HEAD");
+  await git(dir, "clone", "-q", origin, path.join(dir, "code", "api"));
+  const clone = path.join(dir, "code", "api");
+  const repos = new Repos({ roots: path.join(dir, "code"), host: "github.example.com", work: path.join(dir, "work") });
+  repos.index = new Map([["github.example.com/acme/api", clone]]);
+  assert.equal(await repos.find("Acme/API"), clone);
+  assert.equal(await repos.find("acme/none"), null);
+  const place = await repos.checkout("acme/api", 88);
+  await assert.rejects(repos.apply("acme/api", 88, [{ file: "a.ts", find: "one", replace: "1" }, { file: "a.ts", find: "nine", replace: "9" }]), /no longer fits/);
+  assert.equal(await readFile(path.join(place.copy, "a.ts"), "utf8"), "one\ntwo\n");
+  await repos.apply("acme/api", 88, [{ file: "a.ts", find: "one", replace: "1" }]);
+  assert.equal(await readFile(path.join(place.copy, "a.ts"), "utf8"), "1\ntwo\n");
+  assert.equal(await readFile(path.join(clone, "a.ts"), "utf8"), "one\ntwo\n", "your own clone is untouched");
+  assert.equal((await repos.checkout("acme/api", 88)).changed, true, "your changes there are kept");
+  await symlink("/etc/hostname", path.join(place.copy, "link"));
+  await assert.rejects(repos.apply("acme/api", 88, [{ file: "link", find: "a", replace: "b" }]), /not a normal file/);
+});
+
+test("remote addresses", () => {
+  for (const address of ["https://github.example.com/Acme/api.git", "git@github.example.com:acme/api.git", "ssh://git@github.example.com:22/acme/api", "https://me@github.example.com/acme/api/"]) {
+    assert.equal(remoteName(address), "github.example.com/acme/api", address);
+  }
+  assert.equal(remoteName("/local/path"), null);
+});
+
+const said = (login, hour, __typename = "User") => ({ author: { login, __typename }, createdAt: `2026-01-01T0${hour}:00:00Z`, bodyText: `by ${login}` });
+const talk = (over, since = null) => detail({ title: "x", state: "OPEN", updatedAt: "2026-01-01T09:00:00Z", ...over }, { since }, "you").replied;
+const threads = (...lists) => ({ reviewThreads: { nodes: lists.map((nodes) => ({ isResolved: false, comments: { nodes } })) } });
+const conversation = (...nodes) => ({ comments: { nodes } });
+
+test("a reply to your comment is found", () => {
+  assert.equal(talk(threads([said("you", 1), said("jo", 2)])).who, "jo");
+  assert.equal(talk(threads([said("jo", 1), said("you", 2)])), null, "you had the last word");
+  assert.equal(talk(threads([said("jo", 1), said("kim", 2)])), null, "you were not part of it");
+  assert.equal(talk(threads([said("you", 1), said("ci[bot]", 2, "Bot")])), null, "bots do not wait");
+  assert.equal(talk(threads([said("you", 1), said("jo", 2)]), "2026-01-01T03:00:00Z"), null, "already seen");
+  assert.equal(talk({ reviewThreads: { nodes: [{ isResolved: true, comments: { nodes: [said("you", 1), said("jo", 2)] } }] } }), null, "resolved");
+  assert.equal(talk(conversation(said("you", 1), said("jo", 2), said("kim", 3))).who, "jo");
+  assert.equal(talk(conversation(said("you", 1), said("jo", 2), said("kim", 3)), "2026-01-01T02:30:00Z"), null, "the rest of a busy conversation is not for you");
+  assert.equal(talk(conversation(said("jo", 1))), null);
+  assert.equal(talk({}), null);
+});
+
+test("a reply to your comment waits for you and cannot be cleared by a rule", async (t) => {
   const { engine } = await setup(t);
-  await engine.saveSettings({ tokenVariable: "OLD_TOKEN" });
-  await engine.saveSettings({ tokenVariable: "" });
-  assert.equal((await engine.settings()).tokenVariable, "");
-  await assert.rejects(engine.saveSettings({ tokenVariable: "not ok" }));
+  const item = (await engine.snapshot()).waiting.find((i) => i.key === "acme/search#130");
+  assert.equal(item.ask, "answer");
+  assert.equal(item.person.name, "jo");
+  await engine.addRule({ name: "All", when: { repo: "acme/search" }, action: "done", evenIfHumansComment: true, auto: true });
+  await engine.refresh({ force: true });
+  assert.ok(keys(await engine.snapshot(), "waiting").includes("acme/search#130"));
+  assert.equal((await engine.act("acme/search#130", "done", { by: "ai", why: "x" })).ok, false);
+  assert.equal((await engine.act("acme/search#130", "done", { by: "you" })).ok, true);
+});
+
+test("the queries ask for what the replies need", () => {
+  const gh = new GitHub({ host: "github.example.com", token: "x" });
+  assert.match(gh.part({ repo: "a/b", number: 1, type: "PullRequest" }, 0), /reviewThreads\(last:30\)/);
+  assert.match(gh.part({ repo: "a/b", number: 1, type: "Issue" }, 0), /comments\(last:30\)/);
+});
+
+async function onHost(t) {
+  const base = await setup(t);
+  await base.engine.saveSettings({ host: "github.example.com" });
+  await base.engine.refresh({ force: true });
+  return base;
+}
+const again = async ({ engine }) => {
+  await engine.refresh({ force: true });
+  return (await engine.takeFresh()).map((i) => i.key);
+};
+const answer = (gh, key, who, text) => {
+  const at = new Date(Date.now() + 5000).toISOString();
+  const node = gh.nodes.get(key);
+  const event = { __typename: "IssueComment", createdAt: at, author: { login: who, __typename: who.endsWith("[bot]") ? "Bot" : "User" }, bodyText: text };
+  node.updatedAt = at;
+  node.tl.nodes.push(event);
+  node.comments.nodes.push(event);
+};
+
+test("you only hear about what is new and waits for you", async (t) => {
+  const base = await onHost(t);
+  const { engine, gh } = base;
+  assert.deepEqual(await engine.takeFresh(), [], "the first time only takes stock");
+  assert.deepEqual(await again(base), []);
+
+  answer(gh, "acme/search#130", "you", "And on logout?");
+  answer(gh, "acme/search#130", "jo", "Also then.");
+  answer(gh, "acme/roadmap#12", "pat", "Week 48: on track.");
+  answer(gh, "acme/api#88", "alex", "Any news?");
+  assert.deepEqual(await again(base), ["acme/search#130"], "not the rest and not your own PR");
+  assert.deepEqual(await again(base), [], "once only");
+
+  gh.nodes.get("acme/payments#412").tl.nodes.push({ __typename: "PullRequestCommit", commit: { committedDate: new Date().toISOString(), messageHeadline: "Typo" } });
+  assert.deepEqual(await again(base), [], "a commit is not a question");
+
+  gh.nodes.get("acme/payments#412").asked.nodes.push({ createdAt: new Date().toISOString(), requestedReviewer: { __typename: "User", login: "you" } });
+  assert.deepEqual(await again(base), ["acme/payments#412"], "asked again");
+
+  gh.reviewList.push({ repo: "acme/infra", number: 77, direct: true });
+  gh.nodes.get("acme/infra#77").state = "OPEN";
+  await engine.saveSettings({ desktopNotifications: false });
+  assert.deepEqual(await again(base), [], "turned off");
+  await engine.saveSettings({ desktopNotifications: true });
+  assert.deepEqual(await again(base), [], "no flood after turning it on");
+});
+
+test("pretend data and a failed first load never notify", async (t) => {
+  const { engine, gh } = await setup(t);
+  await engine.takeFresh();
+  answer(gh, "acme/docs#57", "kim", "@you hello?");
+  await engine.refresh({ force: true });
+  assert.deepEqual(await engine.takeFresh(), []);
+
+  const real = gh.notifications;
+  gh.notifications = async () => { throw new Error("down"); };
+  gh.reviewRequests = async () => { throw new Error("down"); };
+  await engine.saveSettings({ host: "other.example.com" });
+  await engine.refresh({ force: true });
+  assert.deepEqual(await engine.takeFresh(), []);
+  gh.notifications = real;
+  gh.reviewRequests = async () => [];
+  await engine.refresh({ force: true });
+  assert.deepEqual(await engine.takeFresh(), []);
+});
+
+async function desktop(t, help, behavior = "") {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "inbox-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const write = async (name, body) => {
+    await writeFile(path.join(dir, name), `#!/bin/sh\n${body}\n`);
+    await chmod(path.join(dir, name), 0o755);
+    return path.join(dir, name);
+  };
+  const program = await write("notify", `if [ "$1" = --help ]; then echo "${help}"; exit 0; fi\nfor a in "$@"; do printf '%s\\n' "$a" >> "${dir}/sent"; done\n${behavior}`);
+  const opener = await write("open", `printf '%s' "$1" > "${dir}/opened"`);
+  const read = (name) => readFile(path.join(dir, name), "utf8").catch(() => "");
+  return { notifier: new Notifier({ url: "http://127.0.0.1:4174/", program, opener, platform: "linux" }), read };
+}
+const waits = (n, over = {}) => ({ key: `acme/api#${n}`, ask: "review", title: `PR ${n}`, person: { name: "sam" }, ...over });
+
+test("notifications show as plain text, also with an older notify-send", async (t) => {
+  const { notifier, read } = await desktop(t, "--urgency");
+  await notifier.announce([waits(1, { title: "--help <b>$(touch x)</b> & a\\nb" })]);
+  assert.equal(notifier.error, null);
+  const lines = (await read("sent")).split("\n");
+  assert.deepEqual(lines.slice(lines.indexOf("--"), -1), ["--", "sam asks for your review", "--help &lt;b&gt;$(touch x)&lt;/b&gt; &amp; a\\\\nb"]);
+  assert.ok(!lines.includes("--wait"));
+});
+
+test("clicking a notification opens its item", async (t) => {
+  const { notifier, read } = await desktop(t, "--action --wait --print-id", "echo 12; sleep 0.2; echo default");
+  await notifier.announce([waits(7, { ask: "answer" })]);
+  for (let i = 0; i < 50 && !(await read("opened")); i += 1) await new Promise((r) => setTimeout(r, 40));
+  assert.equal(await read("opened"), "http://127.0.0.1:4174/#acme%2Fapi%237");
+  assert.match(await read("sent"), /sam waits for your answer/);
+});
+
+test("many at once become one notification", async (t) => {
+  const { notifier, read } = await desktop(t, "");
+  await notifier.announce([1, 2, 3, 4].map((n) => waits(n)));
+  assert.equal((await read("sent")).match(/4 things wait for you/g).length, 1);
+});
+
+test("a desktop without notifications is explained, not fatal", async (t) => {
+  const missing = new Notifier({ url: "x", program: "/nonexistent/notify-send", platform: "linux" });
+  await missing.announce([waits(1)]);
+  assert.match(missing.error, /dnf install libnotify/);
+  const { notifier } = await desktop(t, "", "echo 'Cannot autolaunch D-Bus' >&2; exit 1");
+  await notifier.announce([waits(1)]);
+  assert.match(notifier.error, /Cannot autolaunch D-Bus/);
+  const elsewhere = new Notifier({ url: "x", platform: "win32" });
+  await elsewhere.announce([waits(1)]);
+  assert.equal(elsewhere.error, null);
+  await assert.rejects(elsewhere.send("a", "b"), /Linux only/);
+});
+
+test("a personal review you put aside is parked last, until something happens", async (t) => {
+  const { engine, gh } = await setup(t);
+  await engine.act("acme/payments#412", "done", { by: "you" });
+  let last = (await engine.snapshot()).waiting.at(-1);
+  assert.deepEqual([last.key, last.parked], ["acme/payments#412", true]);
+  gh.nodes.get("acme/payments#412").updatedAt = new Date(Date.now() + 1000).toISOString();
+  await engine.refresh({ force: true });
+  const first = (await engine.snapshot()).waiting[0];
+  assert.deepEqual([first.key, first.parked], ["acme/payments#412", false]);
+});
+
+test("a notification nobody confirms is sent the simple way, so errors come out", async (t) => {
+  const { notifier } = await desktop(t, "--action --wait --print-id", 'case "$*" in *--wait*) exec sleep 5;; esac; echo "no service" >&2; exit 1');
+  notifier.confirmMs = 150;
+  await notifier.announce([waits(1)]);
+  assert.match(notifier.error, /no service/);
+  const fine = await desktop(t, "--action --wait --print-id", 'case "$*" in *--wait*) exec sleep 5;; esac');
+  fine.notifier.confirmMs = 150;
+  await fine.notifier.announce([waits(1)]);
+  assert.equal(fine.notifier.error, null);
+  assert.equal(fine.notifier.waiting, 0);
 });

@@ -2,7 +2,7 @@
 
 export const ACTIONS = ["done", "unsubscribe", "fyi", "important"];
 export const FIELDS = ["repo", "type", "reason", "title", "author", "label", "state"];
-export const BUCKETS = ["needs", "mine", "maybe", "fyi", "hidden"];
+export const BUCKETS = ["waiting", "mine", "rest", "hidden"];
 
 const list = (value) => (Array.isArray(value) ? value : [value]);
 
@@ -58,6 +58,7 @@ export function protection(item) {
   if (item.review === "direct" && open(item)) return "your review is requested";
   if (item.mine && open(item)) return "it is your open PR";
   if (item.mentioned || item.reason === "mention") return "you were mentioned";
+  if (item.replied) return "someone replied to you";
   if (item.reason === "assign" && item.state !== "closed" && item.state !== "merged") return "it is assigned to you";
   if (item.reason === "approval_requested") return "a deployment waits for your approval";
   if (item.reason === "security_alert") return "it is a security alert";
@@ -88,56 +89,73 @@ export function classify(item, rules, now = Date.now()) {
   const base = rank(item, now);
   const important = hit.find((rule) => rule.action === "important");
   if (important) {
-    return { ...base, bucket: "needs", score: base.score + 100, rule: important, why: `Your rule: ${important.name}` };
+    return { ...base, bucket: base.bucket === "mine" ? "mine" : "waiting", score: base.score + 100, rule: important, why: `Your rule: ${important.name}` };
   }
   if (clearing && !blocked) return { ...base, bucket: "hidden", rule: clearing, why: `Your rule: ${clearing.name}` };
   if (clearing) return { ...base, rule: clearing, blocked, why: `${base.why} (kept: ${blocked})` };
   const fyi = hit.find((rule) => rule.action === "fyi");
-  if (fyi && !protection(item)) return { ...base, bucket: "fyi", rule: fyi, why: `Your rule: ${fyi.name}` };
+  if (fyi && !protection(item)) return { ...base, bucket: "rest", rule: fyi, why: `Your rule: ${fyi.name}` };
   return base;
 }
 
-function rank(item, now) {
-  const age = days(item.updatedAt, now);
-  const fresh = item.changes?.length ?? 0;
-  const at = (bucket, score, why) => ({ bucket, score, why, rule: null, blocked: null });
+const humanText = (item) => (item.changes ?? []).some((c) => c.human && c.text);
 
+// Where your own PR stands. "act" = you, "ready" = merge it, "waiting" = others, "draft".
+export function lane(item) {
+  if (needsFix(item) || humanText(item)) return "act";
+  if (item.state === "draft") return "draft";
+  if (item.reviewDecision === "APPROVED" && item.ci !== "pending") return "ready";
+  return "waiting";
+}
+
+function rank(item, now) {
+  const age = item.updatedAt ? days(item.updatedAt, now) : 0;
+  const fresh = item.changes?.length ?? 0;
+  const at = (bucket, score, why, ask = "look") => ({ bucket, score, why, ask, rule: null, blocked: null });
+
+  // Your own delivery. It can usually wait longer than people who wait for you.
   if (item.mine && open(item)) {
-    if (needsFix(item)) {
-      const what = [
-        item.ci === "failed" && "CI failed",
-        item.reviewDecision === "CHANGES_REQUESTED" && "changes requested",
-        item.mergeable === "CONFLICTING" && "merge conflict",
-      ].filter(Boolean);
-      return at("needs", 80, `Your PR: ${what.join(", ")}`);
-    }
-    if (item.changes?.some((c) => c.human && c.text)) return at("needs", 70, "Someone replied on your PR");
-    if (item.state === "draft") return at("mine", 10, "Your draft");
-    if (item.reviewDecision === "APPROVED" && item.ci !== "pending") return at("mine", 60, "Approved, ready to merge");
-    const waiting = waitingOn(item, now);
-    if (waiting.length) {
-      const longest = Math.max(...waiting.map((w) => w.days ?? 0));
-      const names = waiting.map((w) => w.name).join(", ");
-      return at("mine", 30 + Math.min(longest, 20), `Waiting for ${names}${longest ? `, ${longest}d` : ""}`);
-    }
-    return at("mine", 25, item.ci === "pending" ? "CI is running" : "No reviewer requested");
+    const longest = Math.max(0, ...waitingOn(item, now).map((w) => w.days ?? 0));
+    const score = { ready: 60, act: 50, waiting: 20 + Math.min(longest, 20), draft: 5 }[lane(item)];
+    return at("mine", score, lane(item), lane(item) === "act" ? "fix" : "look");
   }
-  if (item.review === "direct" && open(item)) {
-    return at("needs", 90 + Math.min(age, 9), "Your review is requested");
-  }
+  if (item.review === "direct" && open(item)) return at("waiting", 90 + Math.min(age, 9), "Your review is requested", "review");
   const guard = protection(item);
-  if (guard === "a deployment waits for your approval") return at("needs", 88, "Deployment needs your approval");
-  if (guard === "it is a security alert") return at("needs", 75, "Security alert");
-  if (guard === "you were mentioned") return at(fresh ? "needs" : "maybe", fresh ? 78 : 45, "You were mentioned");
-  if (guard === "it is assigned to you") return at(fresh ? "needs" : "maybe", fresh ? 65 : 40, "Assigned to you");
-  if (guard) return at("maybe", 35, "Invitation");
-  if (item.review === "team" && open(item)) return at("maybe", 50, "Your team's review is requested");
-  if (item.reason === "team_mention") return at("maybe", 40, "Your team was mentioned");
-  if (item.changes?.some((c) => c.human && c.text)) return at("maybe", 35, "New comments");
-  if (item.state === "merged" || item.state === "closed") return at("fyi", 20, `Now ${item.state}`);
-  if (item.type === "CheckSuite") return at("fyi", 15, "Workflow run");
-  if (item.type === "Release") return at("fyi", 12, "New release");
-  return at("fyi", 10, fresh ? "Updated" : "No visible change");
+  if (item.replied && !(guard === "you were mentioned" && fresh)) return at("waiting", 70, "Reply to your comment", "answer");
+  if (guard === "a deployment waits for your approval") return at("waiting", 95, "Deployment needs your approval", "approve");
+  if (guard === "it is a security alert") return at("waiting", 75, "Security alert");
+  if (guard === "you were mentioned") return fresh ? at("waiting", 80, "You were mentioned", "answer") : at("rest", 45, "You were mentioned");
+  if (guard === "it is assigned to you") return fresh ? at("waiting", 65, "Assigned to you") : at("rest", 40, "Assigned to you");
+  if (guard) return at("rest", 35, "Invitation");
+  // Someone replied on something you opened, so they probably wait for your answer.
+  if (item.reason === "author" && humanText(item)) return at("waiting", 60, "Reply on something you opened", "answer");
+  if (item.review === "team" && open(item)) return at("waiting", 40, "Your team's review is requested", "review");
+  if (item.reason === "team_mention") return at("rest", 40, "Your team was mentioned");
+  if (humanText(item)) return at("rest", 30, "New comments");
+  if (item.state === "merged" || item.state === "closed") return at("rest", 20, `Now ${item.state}`);
+  return at("rest", 10, fresh ? "Updated" : "No visible change");
+}
+
+// The person a tile shows, and since when they wait.
+export function person(item, me) {
+  const said = item.replied ?? (item.changes ?? []).filter((c) => c.human && c.text).at(-1);
+  if (item.review) {
+    const asked = (item.reviewers ?? []).find((r) => r.name === me)?.since;
+    return { name: item.author, since: asked ?? item.updatedAt };
+  }
+  return { name: said?.who ?? item.author, since: said?.at ?? item.updatedAt };
+}
+
+const FOLDED = { Release: "Releases", CheckSuite: "Workflow runs", WorkflowRun: "Workflow runs", Discussion: "Discussions" };
+
+// Piles for the rest, so many similar things become one thing to click away.
+export function groupOf(item) {
+  if (FOLDED[item.type]) return { id: `type ${item.type}`, icon: item.type === "Release" ? "tag" : "gear", name: FOLDED[item.type] };
+  const label = item.labels?.[0];
+  if (label) return { id: `label ${label}`, icon: /deploy|release/i.test(label) ? "rocket" : "ticket", name: label.replaceAll("-", " ") };
+  if (/\[bot\]$|-bot$/i.test(item.author ?? "")) return { id: `author ${item.author}`, icon: "gear", name: item.author.replace(/\[bot\]$/, "") };
+  if (item.state === "merged") return { id: "merged", icon: "merge", name: "Merged" };
+  return { id: `repo ${item.repo}`, icon: "bubble", name: item.repo.split("/")[1] };
 }
 
 const escape = (text) => String(text).replaceAll("*", "");

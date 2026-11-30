@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { FakeGitHub } from "./fake.mjs";
 import { GitHub, endpoints, findToken } from "./github.mjs";
-import { BUCKETS, candidates, classify, matches, protection, suggestions, validateRule, waitingOn } from "./rules.mjs";
+import { BUCKETS, candidates, classify, groupOf, lane, matches, person, protection, suggestions, validateRule, waitingOn } from "./rules.mjs";
 import { Store } from "./store.mjs";
 
 export const DEFAULT_SETTINGS = {
@@ -12,6 +12,10 @@ export const DEFAULT_SETTINGS = {
   rulesPaused: false, // true: rules only sort, nothing is cleared
   aiActs: false, // false: AI suggests. true: AI may clear unprotected items
   maxAutoPerRefresh: 25,
+  aiProgram: "", // for example "opencode". Empty: no AI
+  aiModel: "", // empty: the default of the AI program
+  repoRoots: "~/workspace", // folders with your clones
+  desktopNotifications: true, // Linux only, when someone starts waiting for you
   guidance: "", // plain words for the AI
   reviewPrompt:
     "Give me a short review brief. 1) What behaves differently for users or callers. 2) Why. " +
@@ -20,7 +24,7 @@ export const DEFAULT_SETTINGS = {
 };
 
 const EMPTY = {
-  items: {}, done: {}, dismissed: {}, seen: {}, opened: {}, log: [], proposals: [], ignoredSuggestions: [], lastRefresh: 0, error: null,
+  items: {}, done: {}, dismissed: {}, seen: {}, opened: {}, log: [], proposals: [], ignoredSuggestions: [], lastRefresh: 0, error: null, viewer: null, learnedAt: null, notified: null,
 };
 const KEEP_MS = 12 * 7 * 86_400_000;
 const CLEARING = ["done", "unsubscribe"];
@@ -30,8 +34,15 @@ const later = (...dates) => dates.filter(Boolean).sort((a, b) => Date.parse(a) -
 const brief = (i) => ({ repo: i.repo, type: i.type, reason: i.reason, title: i.title, author: i.author, labels: i.labels, state: i.state });
 const blank = (key, repo, number, type) => ({
   key, repo, number, type, title: key, url: null, reason: null, updatedAt: null, thread: null, mine: false, review: null, labels: [],
-  changes: [], reviewers: [], author: null, state: null, mentioned: false, detailsOk: false, pinned: false,
+  changes: [], reviewers: [], author: null, state: null, mentioned: false, replied: null, detailsOk: false, pinned: false,
 });
+
+// Changes when a person does something new that you should hear about. New commits alone do not count.
+function signal(item, me) {
+  const asked = item.review === "direct" ? (item.reviewers ?? []).find((r) => r.name === me)?.since : null;
+  const said = item.review ? null : (item.changes ?? []).filter((c) => c.human && c.text).at(-1)?.at;
+  return [item.review, asked, item.replied?.at, said].filter(Boolean).join(" ") || item.reason || "new";
+}
 
 export class Engine {
   constructor(root, { client } = {}) {
@@ -102,23 +113,25 @@ export class Engine {
     let mine = null;
     let reviews = null;
     let details = null;
+    let viewer = null;
     try {
       const gh = await this.client(ctx);
-      await gh.viewer();
+      viewer = await gh.viewer();
       const results = await Promise.allSettled([gh.notifications(), gh.myPrs(), gh.reviewRequests()]);
       [inbox, mine, reviews] = results.map((r) => (r.status === "fulfilled" ? r.value : null));
       problem = results.find((r) => r.status === "rejected")?.reason.message ?? null;
 
       const refs = new Map();
+      const baseline = (key, read) => (before.items[key]?.baseline === undefined ? read ?? null : before.items[key].baseline);
       const want = (key, repo, number, type, read) =>
         refs.set(key, { key, repo, number, type, since: later(before.seen[key], read) });
-      for (const n of inbox ?? []) if (n.number && !keyOf(n).startsWith("thread:")) want(keyOf(n), n.repo, n.number, n.type, n.thread.lastReadAt);
+      for (const n of inbox ?? []) if (n.number && !keyOf(n).startsWith("thread:")) want(keyOf(n), n.repo, n.number, n.type, baseline(keyOf(n), n.thread.lastReadAt));
       for (const p of [...(mine ?? []), ...(reviews ?? [])]) {
         const key = `${p.repo}#${p.number}`;
-        if (!refs.has(key)) want(key, p.repo, p.number, "PullRequest", before.items[key]?.thread?.lastReadAt);
+        if (!refs.has(key)) want(key, p.repo, p.number, "PullRequest", baseline(key, before.items[key]?.thread?.lastReadAt));
       }
       for (const i of Object.values(before.items)) {
-        if (i.number && !i.key.startsWith("thread:") && !refs.has(i.key)) want(i.key, i.repo, i.number, i.type, i.thread?.lastReadAt);
+        if (i.number && !i.key.startsWith("thread:") && !refs.has(i.key)) want(i.key, i.repo, i.number, i.type, baseline(i.key, i.thread?.lastReadAt));
       }
       details = await gh.enrich([...refs.values()].slice(0, 300));
     } catch (error) {
@@ -130,6 +143,7 @@ export class Engine {
     await this.change(store, (state) => {
       state.error = problem;
       state.lastRefresh = Date.now();
+      state.viewer = viewer ?? state.viewer;
       if (details) this.merge(state, inbox, mine, reviews, details);
     });
 
@@ -152,6 +166,7 @@ export class Engine {
         Object.assign(ensure(key, n.repo, n.number, n.type), {
           title: n.title, url: n.url, reason: n.reason, updatedAt: n.updatedAt, thread: n.thread,
         });
+        if (items[key].baseline === undefined) items[key].baseline = n.thread.lastReadAt ?? null;
       }
       for (const i of Object.values(items)) if (i.thread && !current.has(i.key)) i.thread.unread = false;
     }
@@ -202,7 +217,7 @@ export class Engine {
   // ---- clearing --------------------------------------------------------
 
   // `by` is "you", "rule" or "ai". Only "you" may clear a protected item.
-  async act(key, action, { by, rule = null, why = "" }) {
+  async act(key, action, { by, rule = null, why = "", skip = false }) {
     if (!CLEARING.includes(action)) throw new Error("Unknown action.");
     const ctx = await this.context();
     const gh = await this.client(ctx);
@@ -247,16 +262,87 @@ export class Engine {
         live.thread = null;
         live.pinned = false;
         live.changes = [];
-        if (live.review === "team") s.dismissed[key] = live.updatedAt;
+        if (live.review) s.dismissed[key] = live.updatedAt;
         if (!live.mine && !live.review) delete s.items[key];
       }
       s.log.unshift({
-        id: randomUUID(), at: now, key, title: item.title, url: item.url, action, by, why: why || rule?.name || "",
+        id: randomUUID(), at: now, key, title: item.title, url: item.url, action, by, skip, why: why || rule?.name || "",
         ruleId: rule?.id ?? null, threadId: item.thread?.id ?? null, opened: Boolean(s.opened[key]), item: brief(item), copy: item,
       });
       s.log = s.log.slice(0, 500).map((e, n) => (n < 200 ? e : { ...e, copy: undefined }));
     });
     return { ok: true, warning };
+  }
+
+  // You do not care about these. Clears them and remembers it, so AI can learn from it.
+  async skip(keys) {
+    const done = [];
+    let reason = null;
+    for (const key of keys.slice(0, 100)) {
+      const result = await this.act(key, "done", { by: "you", skip: true });
+      if (result.ok) done.push(key);
+      else reason = result.reason;
+    }
+    const { store } = await this.context();
+    const log = (await this.load(store)).log;
+    return { ok: done.length > 0, reason, ids: done.map((key) => log.find((e) => e.key === key && e.skip)?.id).filter(Boolean) };
+  }
+
+  matches(rule, item) {
+    return matches(rule, item);
+  }
+
+  async learningData() {
+    const { store, settings } = await this.context();
+    const state = await this.load(store);
+    const snap = await this.snapshot();
+    return {
+      guidance: settings.guidance,
+      skipped: state.log.filter((e) => e.skip && !e.restored && e.item).slice(0, 80).map((e) => e.item),
+      kept: state.log.filter((e) => e.item && (e.restored || e.opened)).slice(0, 40).map((e) => e.item),
+      waiting: snap.waiting.map(brief),
+      rules: (await this.rules()).map(({ name, when, action }) => ({ name, when, action })),
+    };
+  }
+
+  learned({ store }) {
+    return this.change(store, (s) => void (s.learnedAt = new Date().toISOString()));
+  }
+
+  // ---- what AI prepared ------------------------------------------------
+
+  async saveCards({ store }, cards) {
+    await store.locked(async () => {
+      const saved = await store.read("cards.json", {});
+      for (const [key, value] of cards) saved[key] = { at: new Date().toISOString(), ...value };
+      const recent = Object.entries(saved).sort((a, b) => Date.parse(b[1].at) - Date.parse(a[1].at)).slice(0, 400);
+      await store.write("cards.json", Object.fromEntries(recent));
+    });
+  }
+
+  async markRemark({ store }, key, id, mark) {
+    await store.locked(async () => {
+      const saved = await store.read("cards.json", {});
+      const remark = saved[`${key} remarks`]?.remarks?.find((r) => r.id === id);
+      if (remark) remark[mark] = true;
+      await store.write("cards.json", saved);
+    });
+  }
+
+  // What started waiting for you since the last call. The first call only takes stock.
+  async takeFresh() {
+    const { settings, store } = await this.context();
+    const { waiting, error } = await this.snapshot();
+    return this.change(store, (s) => {
+      const first = !s.notified;
+      // A failed first load would make everything look new later.
+      if (first && error) return [];
+      const before = s.notified ?? {};
+      const fresh = waiting.filter((i) => before[i.key] !== i.signal && !i.pinned);
+      const merged = { ...before, ...Object.fromEntries(waiting.map((i) => [i.key, i.signal])) };
+      s.notified = Object.fromEntries(Object.entries(merged).slice(-2000));
+      return first || !settings.host || !settings.desktopNotifications ? [] : fresh;
+    });
   }
 
   aiGuard(item) {
@@ -290,7 +376,6 @@ export class Engine {
     await this.change(store, (s) => {
       if (!s.items[key]) return;
       s.opened[key] = new Date().toISOString();
-      s.seen[key] = s.opened[key];
     });
   }
 
@@ -425,30 +510,50 @@ export class Engine {
     const { settings, store } = await this.context();
     const state = await this.load(store);
     const rules = await this.rules();
-    const sections = Object.fromEntries(BUCKETS.map((b) => [b, []]));
+    const cards = await store.read("cards.json", {});
+    const out = Object.fromEntries(BUCKETS.map((b) => [b, []]));
     const counts = {};
     for (const item of Object.values(state.items)) {
       const dismissed = state.dismissed[item.key];
       if (dismissed && item.review === "team" && !item.thread && dismissed === item.updatedAt) continue;
+      // You put a personal review request aside, but that person still waits: it stays, faded, until something happens.
+      const parked = item.review === "direct" && !item.thread && !item.pinned && dismissed === item.updatedAt;
       const verdict = classify(item, rules, now);
       if (verdict.rule) counts[verdict.rule.id] = (counts[verdict.rule.id] ?? 0) + 1;
-      const bucket = item.pinned && verdict.bucket === "hidden" ? "maybe" : verdict.bucket;
-      sections[bucket].push({
+      const bucket = item.pinned && verdict.bucket === "hidden" ? "rest" : verdict.bucket;
+      const card = cards[item.key];
+      const remarks = cards[`${item.key} remarks`];
+      out[bucket].push({
         key: item.key, repo: item.repo, number: item.number, type: item.type, title: item.title, url: item.url, reason: item.reason,
         author: item.author, labels: item.labels, state: item.state, ci: item.ci ?? null, updatedAt: item.updatedAt, changes: item.changes,
-        since: later(state.seen[item.key], item.thread?.lastReadAt), hasThread: Boolean(item.thread), unread: item.thread?.unread ?? false,
-        pinned: item.pinned, waiting: item.mine ? waitingOn(item, now) : [], mine: item.mine, review: item.review,
-        protected: protection(item), why: verdict.why, score: verdict.score, rule: verdict.rule && { name: verdict.rule.name, action: verdict.rule.action },
-        candidates: candidates(item), proposal: state.proposals.find((p) => p.kind === "item" && p.key === item.key) ?? null,
+        hasThread: Boolean(item.thread), pinned: item.pinned, parked, mine: item.mine, review: item.review, protected: protection(item),
+        why: verdict.why, score: verdict.score, ask: verdict.ask, rule: verdict.rule && { name: verdict.rule.name, action: verdict.rule.action },
+        person: person(item, state.viewer), signal: signal(item, state.viewer), replied: item.replied ?? null, group: groupOf(item), candidates: candidates(item),
+        card: card && card.stamp === item.updatedAt ? card.card : null,
+        ...(item.mine ? {
+          lane: remarks?.remarks?.some((r) => !r.used) && remarks.stamp === item.updatedAt ? "act" : lane(item), waiting: waitingOn(item, now), reviewDecision: item.reviewDecision ?? null, mergeable: item.mergeable ?? null,
+          feedback: item.reviewDecision === "CHANGES_REQUESTED" || item.changes.some((c) => c.human && c.text),
+          remarks: remarks && remarks.stamp === item.updatedAt ? remarks.remarks : null, copy: remarks?.copy ?? null,
+        } : {}),
+        proposal: state.proposals.find((p) => p.kind === "item" && p.key === item.key) ?? null,
       });
     }
-    for (const b of BUCKETS) sections[b].sort((a, c) => c.score - a.score || Date.parse(c.updatedAt) - Date.parse(a.updatedAt));
+    for (const b of BUCKETS) out[b].sort((a, c) => a.parked - c.parked || c.score - a.score || Date.parse(a.person.since) - Date.parse(c.person.since));
+    const proposals = [];
+    for (const p of state.proposals.filter((p) => p.kind === "rule")) {
+      const now = Object.values(state.items).filter((i) => matches(p.rule, i));
+      const past = state.log.filter((e) => e.item && matches(p.rule, e.item));
+      proposals.push({
+        id: p.id, rule: p.rule, catches: past.filter((e) => e.skip && !e.restored).length + now.filter((i) => !classify(i, [p.rule]).blocked).length,
+        keeps: now.filter((i) => classify(i, [p.rule]).blocked).length, regrets: past.filter((e) => e.opened || e.restored).length,
+      });
+    }
     return {
-      demo: !settings.host, settings, sections,
+      demo: !settings.host, settings, ...out, proposals,
       rules: rules.map((r) => ({ ...r, now: counts[r.id] ?? 0, past: state.log.filter((e) => e.ruleId === r.id).length })),
-      proposals: state.proposals.filter((p) => p.kind === "rule"),
-      suggestions: suggestions(state.log, rules, state.ignoredSuggestions),
-      log: state.log.slice(0, 60).map(({ copy, item, ...e }) => ({ ...e, canRestore: Boolean(copy) && !e.restored })),
+      suggestions: suggestions(state.log, [...rules, ...proposals.map((p) => p.rule)], state.ignoredSuggestions),
+      skipped: state.log.filter((e) => e.skip && !e.restored && Date.parse(e.at) > Date.parse(state.learnedAt ?? 0)).length,
+      log: state.log.slice(0, 60).map(({ copy, item, ...e }) => ({ ...e, group: item ? groupOf(item) : null, canRestore: Boolean(copy) && !e.restored })),
       lastRefresh: state.lastRefresh, error: state.error,
     };
   }
@@ -463,9 +568,9 @@ export class Engine {
       error: snap.error,
       rules: snap.rules.map(({ name, when, action, auto }) => ({ name, when, action, auto })),
       items: BUCKETS.filter((b) => b !== "hidden").flatMap((section) =>
-        snap.sections[section].map((i) => ({
+        snap[section].map((i) => ({
           key: i.key, section, why: i.why, type: i.type, title: i.title, reason: i.reason, author: i.author, labels: i.labels, state: i.state,
-          protected: i.protected, waiting: i.waiting, choices: i.candidates.map((c, n) => `${n + 1}. ${c.label}`),
+          protected: i.protected, choices: i.candidates.map((c, n) => `${n + 1}. ${c.label}`),
           changes: i.changes.map((c) => ({ who: c.who, what: c.kind, text: c.text.slice(0, 200) })),
         }))),
     };

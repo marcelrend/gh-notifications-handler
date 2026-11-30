@@ -1,10 +1,12 @@
 // Entry point for the Agents window. Only wiring lives here.
 import { CanvasError, createCanvas, joinSession } from "@github/copilot-sdk/extension";
 import { Engine } from "./engine.mjs";
+import { Jobs } from "./jobs.mjs";
 import { startServer } from "./server.mjs";
 import { CANVAS_ID, dataDir } from "./store.mjs";
 
 const engine = new Engine(dataDir());
+const jobs = new Jobs(engine);
 const panels = new Map(); // instanceId -> Promise<server>
 let timer = null;
 let session;
@@ -31,7 +33,7 @@ async function ask({ kind, key, text }) {
 
 function panel(instanceId) {
   if (!panels.has(instanceId)) {
-    const starting = startServer({ engine, ask });
+    const starting = startServer({ engine, jobs, ask });
     panels.set(instanceId, starting);
     starting.catch(() => panels.delete(instanceId));
   }

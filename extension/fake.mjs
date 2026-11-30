@@ -33,6 +33,8 @@ export class FakeGitHub {
         reviewDecision: o.decision ?? null, mergeable: o.mergeable ?? "MERGEABLE",
         reviewRequests: { nodes: (o.asked ?? []).map(([login]) => ({ requestedReviewer: { __typename: "User", login } })) },
         asked: { nodes: (o.asked ?? []).map(([login, h]) => asked(login, h)) },
+        comments: { nodes: (o.events ?? []).filter((e) => e.__typename === "IssueComment") },
+        reviewThreads: { nodes: (o.talks ?? []).map((nodes) => ({ isResolved: false, comments: { nodes } })) },
         commits: { nodes: [{ commit: { statusCheckRollup: o.ci ? { state: o.ci } : null } }] },
         tl: { nodes: o.events ?? [] }, body: o.body, files: o.files,
       });
@@ -74,6 +76,11 @@ export class FakeGitHub {
       events: [comment("kim", 8, "@you do you know if eu-north is live already?")],
     });
     add("acme/mobile", 140, "PullRequest", { title: "Upgrade camera library", author: "lee", hours: 12, reason: "review_requested", review: "team", ci: "SUCCESS", decision: "REVIEW_REQUIRED" });
+    add("acme/search", 130, "PullRequest", {
+      title: "Faster autocomplete", author: "jo", hours: 2, seen: 26, reason: "comment", ci: "SUCCESS", decision: "REVIEW_REQUIRED",
+      events: [review("jo", 2, "COMMENTED", "", ["It drops the cache when you switch language. Is that fine?"])],
+      talks: [[comment("you", 27, "What happens to the cache here?"), comment("jo", 2, "It drops the cache when you switch language. Is that fine?")]],
+    });
     add("acme/infra", 77, "PullRequest", {
       title: "Move queue to new cluster", author: "kim", state: "MERGED", hours: 10, seen: 60, reason: "subscribed", events: [event("MergedEvent", "kim", 10)],
     });
@@ -136,6 +143,16 @@ export class FakeGitHub {
   async done(id) { this.calls.push(["done", id]); this.threads.delete(id); }
   async unsubscribe(id) { this.calls.push(["unsubscribe", id]); }
   async resubscribe(id) { this.calls.push(["resubscribe", id]); }
+
+  async remarks(repo, number) {
+    if (`${repo}#${number}` !== "acme/api#88") return [];
+    const url = "https://github.example.com/acme/api/pull/88";
+    return [
+      { id: "r1", who: "alex", path: "src/search/limits.ts", url, text: "The limit should be per tenant.", hunk: "+  limiter.take(GLOBAL_KEY)" },
+      { id: "r2", who: "alex", url, text: "Is 100 per minute enough for the big ones?" },
+      { id: "r3", who: "dana", url, text: "Could this be a 503 instead?" },
+    ];
+  }
 
   async pr(repo, number) {
     const node = this.nodes.get(`${repo}#${number}`);

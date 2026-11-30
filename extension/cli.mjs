@@ -6,12 +6,14 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Engine } from "./engine.mjs";
+import { Jobs } from "./jobs.mjs";
+import { Notifier } from "./notify.mjs";
 import { startServer } from "./server.mjs";
 import { dataDir } from "./store.mjs";
 
 const PORT = Number(process.env.GH_INBOX_PORT ?? 4174);
 const URL_HERE = `http://127.0.0.1:${PORT}/`;
-const REFRESH_MS = 120_000;
+const REFRESH_MS = 60_000;
 export const REASONS = {
   finished: "It is finished and needs nothing from you",
   automated: "It is an automated message",
@@ -46,9 +48,17 @@ async function serve(engine) {
     await server.close();
     process.exit(0);
   }, 50);
-  server = await startServer({ engine, port: PORT, quit });
-  engine.refresh().catch(() => {});
-  setInterval(() => engine.refresh().catch(() => {}), REFRESH_MS);
+  const jobs = new Jobs(engine);
+  const notifier = new Notifier({ url: URL_HERE });
+  server = await startServer({ engine, jobs, notifier, port: PORT, quit });
+  const refresh = async () => {
+    const result = await engine.refresh().catch(() => null);
+    if (!result || result.skipped) return;
+    await notifier.announce(await engine.takeFresh().catch(() => []));
+    jobs.prepareAll().catch(() => {});
+  };
+  refresh();
+  setInterval(refresh, REFRESH_MS);
   console.log(`The inbox is at ${server.url}`);
 }
 
@@ -95,7 +105,7 @@ async function main([command, ...args]) {
     }
     case "propose": {
       const [key, number, action] = args;
-      const item = Object.values((await engine.snapshot()).sections).flat().find((i) => i.key === key);
+      const item = Object.values(await engine.snapshot()).filter(Array.isArray).flat().find((i) => i.key === key);
       const choice = item?.candidates[Number(number) - 1];
       if (!choice) throw new Error("No such item or choice. Run list again.");
       return print(await engine.proposeRule({ name: choice.label.slice(0, 120), when: choice.when, action }, "Based on what you asked."));
