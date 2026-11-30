@@ -28,6 +28,13 @@ export class FakeGitHub {
       key: `acme/shop#${700 + n}`, repo: "acme/shop", number: 700 + n, title, url: `https://github.example.com/acme/shop/pull/${700 + n}`, draft: false, createdAt: ago(hours),
       pushedAt: ago(hours), ci: "passed", mergeable: "MERGEABLE", reviewDecision: "APPROVED", ...over,
     }));
+    const bump = (repo, number, state, over = {}) => ({
+      repo: `acme/${repo}`, number, title: "Bump ui-kit from 4.1.0 to 4.2.0", url: `https://github.example.com/acme/${repo}/pull/${number}`, state, createdAt: ago(7), mergedAt: state === "MERGED" ? ago(4) : null, ci: "passed", mergeable: "MERGEABLE", ...over,
+    });
+    this.landed = [{
+      key: "acme/ui-kit#77", repo: "acme/ui-kit", number: 77, title: "New empty state", url: "https://github.example.com/acme/ui-kit/pull/77", mergedAt: ago(8),
+      updates: [bump("web", 322, "MERGED"), bump("search", 141, "MERGED"), bump("portal", 18, "MERGED"), bump("shop", 510, "OPEN"), bump("billing", 340, "OPEN"), bump("mobile", 151, "OPEN"), bump("docs", 61, "OPEN", { ci: "failed" })],
+    }];
     this.reviewList = [];
     let id = 1000;
 
@@ -43,8 +50,12 @@ export class FakeGitHub {
         comments: { nodes: (o.events ?? []).filter((e) => e.__typename === "IssueComment") },
         reviewThreads: { nodes: [
           ...(o.talks ?? []).map((nodes) => ({ isResolved: false, comments: { nodes } })),
+          ...(o.said ?? []).map(([isResolved, isOutdated]) => ({ isResolved, isOutdated, comments: { nodes: [comment("you", 54, "What if this fails?")] } })),
           ...(o.ai ?? []).map((isResolved) => ({ isResolved, comments: { nodes: [comment("checker[bot]", o.hours, "Possible null here.")] } })),
         ] },
+        headRefOid: o.head ?? "b".repeat(40), mergedBy: o.mergedBy ? user(o.mergedBy) : null,
+        reviews: { nodes: (o.reviews ?? []).map(([login, state, h]) => ({ author: user(login), state, submittedAt: ago(h) })) },
+        own: { nodes: o.reviewed ? [{ submittedAt: ago(o.reviewed), commit: { oid: "a".repeat(40) } }] : [] },
         early: { nodes: o.ai ? [comment("checker[bot]", o.hours, "Review done.")] : [] },
         commits: { nodes: [{ commit: { statusCheckRollup: o.ci ? { state: o.ci } : null } }] },
         tl: { nodes: o.events ?? [] }, body: o.body, headRefName: o.branch, files: o.files,
@@ -56,7 +67,7 @@ export class FakeGitHub {
 
     add("acme/payments", 412, "PullRequest", {
       title: "Retry failed webhooks with backoff", author: "sam", ai: [true, false], hours: 3, seen: 50, reason: "review_requested", review: "direct",
-      ci: "SUCCESS", asked: [["you", 52]], decision: "REVIEW_REQUIRED",
+      ci: "SUCCESS", asked: [["you", 52]], decision: "REVIEW_REQUIRED", reviewed: 54, said: [[true, true], [true, false], [false, false]],
       events: [commit(6, "Cap retries at five"), commit(5, "Add jitter"), comment("sam", 3, "Fixed, retries are now capped at five. Ready for another look.")],
       body: [
         "## Summary", "This PR introduces a comprehensive, robust retry mechanism for webhook delivery.", "",
@@ -91,6 +102,13 @@ export class FakeGitHub {
       title: "Faster autocomplete", author: "jo", hours: 2, seen: 26, reason: "comment", ci: "SUCCESS", decision: "REVIEW_REQUIRED",
       events: [review("jo", 2, "COMMENTED", "", ["It drops the cache when you switch language. Is that fine?"])],
       talks: [[comment("you", 27, "What happens to the cache here?"), comment("jo", 2, "It drops the cache when you switch language. Is that fine?")]],
+    });
+    // Your team was asked, and someone else did it.
+    add("acme/orders", 64, "PullRequest", {
+      title: "Clean up old coupons", author: "lee", hours: 5, reason: "review_requested", review: "team", ci: "SUCCESS", decision: "APPROVED", reviews: [["kim", "APPROVED", 5]],
+    });
+    add("acme/search", 120, "PullRequest", {
+      title: "Index product names", author: "jo", state: "MERGED", hours: 9, reason: "review_requested", mergedBy: "dana", reviews: [["dana", "APPROVED", 10]], events: [event("MergedEvent", "dana", 9)],
     });
     add("acme/infra", 77, "PullRequest", {
       title: "Move queue to new cluster", author: "kim", state: "MERGED", hours: 10, seen: 60, reason: "subscribed", events: [event("MergedEvent", "kim", 10)],
@@ -152,6 +170,8 @@ export class FakeGitHub {
     return out;
   }
 
+  async landings() { return structuredClone(this.landed); }
+  async changedFiles() { return { files: ["src/webhooks/send.ts"], total: 1, partial: false }; }
   async openPrsBy() { return structuredClone(this.updates); }
 
   async thread(id) {

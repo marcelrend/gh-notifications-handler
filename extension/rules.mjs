@@ -90,6 +90,19 @@ export function waitingOn(item, now = Date.now()) {
   return (item.reviewers ?? []).map((r) => ({ name: r.name, days: r.since ? days(r.since, now) : null }));
 }
 
+// Your team was asked, or you were, and that is no longer needed. Null: someone may still count on you.
+export function offHook(item) {
+  if (item.type !== "PullRequest" || item.mine || !item.detailsOk || item.review === "direct" || item.reason === "team_mention") return null;
+  if ((item.reason !== "review_requested" && item.review !== "team") || protection(item)) return null;
+  if (item.state === "merged") return { what: "merged", who: item.mergedBy ?? null };
+  if (item.state === "closed") return { what: "closed", who: null };
+  // You reviewed it yourself, so the follow-up may be yours too.
+  if (item.myReview) return null;
+  if (item.reviewDecision === "APPROVED") return { what: "approved", who: item.approvedBy ?? null };
+  if (item.review || (item.reviewers ?? []).some((r) => r.me || r.team)) return null;
+  return item.reviewedBy ? { what: "reviewed", who: item.reviewedBy } : { what: "no longer asked", who: null };
+}
+
 // Decides the section, the order in it, and says why.
 export function classify(item, rules, now = Date.now()) {
   const hit = rules.filter((rule) => matches(rule, item));
@@ -128,6 +141,7 @@ function rank(item, now) {
     const score = { ready: 60, act: 50, waiting: 20 + Math.min(longest, 20), draft: 5 }[lane(item)];
     return at("mine", score, lane(item), lane(item) === "act" ? "fix" : "look");
   }
+  if (offHook(item)) return at("rest", 15, "Off the hook");
   if (item.review === "direct" && open(item)) return at("waiting", 90 + Math.min(age, 9), "Your review is requested", "review");
   const guard = protection(item);
   if (item.replied && !(guard === "you were mentioned" && fresh)) return at("waiting", 70, "Reply to your comment", "answer");
@@ -251,7 +265,7 @@ export function mutes(item) {
 export function suggestions(log, rules, dismissed = [], minimum = 3) {
   const groups = new Map();
   for (const entry of log) {
-    if (entry.by !== "you" || entry.restored || !entry.item) continue;
+    if (entry.by !== "you" || entry.restored || entry.quiet || !entry.item) continue;
     for (const c of candidates(entry.item).filter((c) => c.when.title || c.when.reason || c.when.label || c.when.origin)) {
       const id = JSON.stringify(c.when);
       const group = groups.get(id) ?? { id, ...c, done: 0, unsubscribe: 0, opened: 0, keys: new Set() };

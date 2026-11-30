@@ -7,14 +7,15 @@ import path from "node:path";
 import { test } from "node:test";
 import { FakeAi, OpenCode } from "../extension/ai.mjs";
 import { cleanRemarks, parseAnswer } from "../extension/cards.mjs";
-import { Engine } from "../extension/engine.mjs";
+import { AWAY_MS, Engine } from "../extension/engine.mjs";
 import { FakeGitHub } from "../extension/fake.mjs";
 import { GitHub, detail, endpoints, findToken, openRemarks, sameLogin } from "../extension/github.mjs";
 import { Jobs } from "../extension/jobs.mjs";
+import { brings, finished, squares } from "../extension/landing.mjs";
 import { Notifier } from "../extension/notify.mjs";
 import { findOrigin } from "../extension/origin.mjs";
 import { Repos, remoteName } from "../extension/repos.mjs";
-import { candidates, classify, glob, matches, protection, stuck, titlePattern, validateRule } from "../extension/rules.mjs";
+import { candidates, classify, glob, matches, offHook, protection, stuck, suggestions, titlePattern, validateRule } from "../extension/rules.mjs";
 import { startServer } from "../extension/server.mjs";
 
 async function setup(t) {
@@ -868,4 +869,164 @@ test("repos to watch must look like owner/repo", async (t) => {
   const { engine } = await setup(t);
   await assert.rejects(engine.saveSettings({ updateRepos: "acme/shop, oops" }), /oops/);
   await engine.saveSettings({ updateRepos: "acme/shop, acme/web", updateBot: "renew", aiReviewer: "checker" });
+});
+
+test("off the hook: only when nobody counts on you", () => {
+  const base = { key: "a/b#1", repo: "a/b", type: "PullRequest", number: 1, title: "x", reason: "review_requested", review: "team", state: "open", author: "lee", detailsOk: true, changes: [], reviewers: [], reviewDecision: "REVIEW_REQUIRED" };
+  const of = (over) => offHook({ ...base, ...over });
+  assert.deepEqual(of({ state: "merged", mergedBy: "dana" }), { what: "merged", who: "dana" });
+  assert.deepEqual(of({ state: "closed" }), { what: "closed", who: null });
+  assert.deepEqual(of({ reviewDecision: "APPROVED", approvedBy: "kim" }), { what: "approved", who: "kim" });
+  assert.deepEqual(of({ review: null, reviewedBy: "kim" }), { what: "reviewed", who: "kim" });
+  assert.deepEqual(of({ review: null }), { what: "no longer asked", who: null });
+  for (const over of [
+    {}, { review: null, reviewers: [{ name: "web", team: true }] }, { review: null, reviewers: [{ name: "you", me: true }] },
+    ...[
+      { review: "direct" }, { mine: true }, { detailsOk: false }, { mentioned: true }, { reason: "team_mention" }, { reason: "subscribed", review: null }, { replied: { who: "kim" } }, { type: "Issue" },
+    ].map((o) => ({ state: "merged", ...o })),
+    { reviewDecision: "APPROVED", myReview: { at: "2026-11-01T00:00:00Z", oid: "a" } },
+  ]) assert.equal(of(over), null, JSON.stringify(over));
+});
+
+test("off the hook is one pile, and clearing it teaches nothing", async (t) => {
+  const { engine } = await setup(t);
+  const snap = await engine.snapshot();
+  const off = snap.rest.filter((i) => i.off);
+  assert.deepEqual(off.map((i) => i.key).sort(), ["acme/orders#64", "acme/search#120"]);
+  assert.ok(off.every((i) => i.group.id === "off"));
+  const result = await engine.skip(off.map((i) => i.key));
+  assert.equal(result.ids.length, 2);
+  const entry = (await engine.snapshot()).log.find((e) => e.key === "acme/orders#64");
+  assert.deepEqual([entry.quiet, entry.skip], [true, false]);
+  const item = { repo: "a/b", title: "Deploy api to prod", reason: "subscribed", author: "kim", labels: [] };
+  const log = (quiet) => [1, 2, 3, 4].map((n) => ({ by: "you", quiet, key: `a/b#${n}`, item, action: "done", at: "2026-11-01T00:00:00Z" }));
+  assert.ok(suggestions(log(false), []).length > 0);
+  assert.equal(suggestions(log(true), []).length, 0);
+});
+
+test("since your last look: remarks, files and where to compare", async (t) => {
+  const { engine, gh } = await setup(t);
+  const look = async () => (await engine.snapshot()).waiting.find((i) => i.key === "acme/payments#412").look;
+  let now = await look();
+  assert.deepEqual(now.remarks, { done: 2, moved: 0, open: 1 });
+  assert.equal(now.files, 1);
+  assert.match(now.url, /\/pull\/412\/files\/a{40}\.\.b{40}$/);
+  let asked = 0;
+  gh.changedFiles = async () => { asked += 1; return null; };
+  await engine.refresh({ force: true });
+  assert.equal(asked, 0, "no new commits, so not asked again");
+  const { store } = await engine.context();
+  await engine.change(store, (s) => { s.items["acme/payments#412"].myReview.forced = true; });
+  assert.match((await look()).url, /\/compare\/a{40}\.\.b{40}$/, "after a force push");
+  await engine.change(store, (s) => { s.looks = {}; });
+  now = await look();
+  assert.deepEqual([now.files, now.url], [null, null], "unknown is not shown as nothing new");
+  await engine.refresh({ force: true });
+  assert.equal(asked, 1);
+  assert.equal((await look()).files, null, "the old commit is gone");
+});
+
+test("which files changed since a commit, also with added and removed files", async () => {
+  const gh = new GitHub({ host: "github.example.com", token: "x" });
+  const sha = "a".repeat(40);
+  gh.rest = async () => ({ more: false, data: [
+    { filename: "same.js", status: "modified", sha: "1" }, { filename: "new-code.js", status: "modified", sha: "2" }, { filename: "added-since.js", status: "added", sha: "3" },
+    { filename: "gone-before.js", status: "removed", sha: "4" }, { filename: "gone-since.js", status: "removed", sha: "5" }, { filename: 'odd"name.js', status: "added", sha: "6" },
+  ] });
+  let query;
+  gh.graphql = async (q) => { query = q; return { repository: { there: { __typename: "Commit" }, f0: { oid: "1" }, f1: { oid: "x" }, f2: null, f3: null, f4: { oid: "5" }, f5: { oid: "6" } } }; };
+  assert.deepEqual(await gh.changedFiles("a/b", 1, sha), { files: ["new-code.js", "added-since.js", "gone-since.js"], total: 3, partial: false });
+  assert.ok(query.includes('odd\\"name.js'), "names are quoted");
+  gh.graphql = async () => ({ repository: { there: null } });
+  assert.equal(await gh.changedFiles("a/b", 1, sha), null, "that commit is gone");
+  assert.equal(await gh.changedFiles("a/b", 1, 'x") {'), null);
+});
+
+test("where it landed: which updates bring your change", () => {
+  const pr = { repo: "acme/ui-kit", mergedAt: "2026-11-30T08:00:00Z" };
+  const bump = { repo: "acme/web", title: "Bump ui-kit from 4.1.0 to 4.2.0", body: "", branch: "deps/ui-kit", bot: true, createdAt: "2026-11-30T09:00:00Z" };
+  const is = (over) => brings(pr, { ...bump, ...over }, "github.example.com");
+  assert.ok(is({}));
+  assert.ok(!is({ createdAt: "2026-11-30T07:00:00Z" }), "opened before you merged");
+  assert.ok(is({ createdAt: "2026-11-30T07:00:00Z", named: true }), "unless it names your PR");
+  assert.ok(!is({ repo: "acme/ui-kit" }), "your own repo");
+  assert.ok(!is({ repo: "other/web" }), "same name, other owner");
+  assert.ok(!is({ title: "Use the new empty state", branch: "feature", bot: false, named: true }), "a normal PR that mentions yours");
+});
+
+test("where it landed: one square per repo", () => {
+  const up = (repo, number, state, over = {}) => ({ repo, number, state, title: "t", url: `u${number}`, createdAt: "2026-11-28T08:00:00Z", mergedAt: state === "MERGED" ? "2026-11-28T09:00:00Z" : null, ci: "passed", mergeable: "MERGEABLE", ...over });
+  const of = (...list) => squares(list).map((s) => [s.repo, s.state, s.url]);
+  assert.deepEqual(of(up("a/x", 1, "CLOSED"), up("a/x", 2, "OPEN")), [["a/x", "open", "u2"]], "replaced by a newer one");
+  assert.deepEqual(of(up("a/x", 1, "MERGED"), up("a/x", 2, "OPEN")), [["a/x", "in", "u1"]]);
+  assert.deepEqual(of(up("a/y", 1, "OPEN", { ci: "failed" }), up("a/x", 2, "OPEN", { mergeable: "CONFLICTING" }), up("a/z", 3, "CLOSED")), [["a/x", "failed", "u2"], ["a/y", "failed", "u1"], ["a/z", "closed", "u3"]]);
+  const day = Date.parse("2026-11-28T10:00:00Z");
+  const all = squares([up("a/x", 1, "MERGED")]);
+  assert.equal(finished(all, day), false, "still shown for a day");
+  assert.equal(finished(all, day + 2 * 86_400_000), true);
+  assert.equal(finished(squares([up("a/x", 1, "MERGED"), up("a/y", 2, "OPEN")]), day + 9 * 86_400_000), false);
+});
+
+test("where it landed: read from links and titles, without doubles", async () => {
+  const gh = new GitHub({ host: "github.example.com", token: "x" });
+  const node = (repo, number, title = "Bump ui-kit from 1.0.0 to 1.1.0") => ({
+    __typename: "PullRequest", number, title, url: `https://github.example.com/${repo}/pull/${number}`, body: "", headRefName: "deps/ui-kit", state: "OPEN", createdAt: "2026-11-30T09:00:00Z", mergedAt: null,
+    mergeable: "MERGEABLE", author: { login: "renew", __typename: "Bot" }, repository: { nameWithOwner: repo }, commits: { nodes: [{ commit: { statusCheckRollup: { state: "FAILURE" } } }] },
+  });
+  const mine = (repo, number, sources) => ({ number, title: "New", url: "u", mergedAt: "2026-11-30T08:00:00Z", repository: { nameWithOwner: repo }, timelineItems: { nodes: sources.map((source) => ({ source })) } });
+  const asked = [];
+  gh.graphql = async (query, variables) => {
+    asked.push(query);
+    if (variables?.q) return { search: { nodes: [mine("acme/ui-kit", 7, [node("acme/web", 1), { __typename: "Issue" }, null]), mine("acme/quiet", 8, []), null] } };
+    return { r0: { nodes: [node("acme/web", 1), node("acme/shop", 2), node("acme/ui-kit", 3), null] }, r1: { nodes: [] } };
+  };
+  const found = await gh.landings(Date.parse("2026-11-20T00:00:00Z"));
+  assert.deepEqual(found.map((l) => l.key), ["acme/ui-kit#7"], "PRs that landed nowhere are left out");
+  assert.deepEqual(found[0].updates.map((u) => [u.repo, u.ci, Boolean(u.named), "body" in u]), [["acme/web", "failed", true, false], ["acme/shop", "failed", false, false]]);
+  assert.equal(asked.length, 2);
+});
+
+test("where it landed: hide one, and a problem never blocks the inbox", async (t) => {
+  const { engine, gh } = await setup(t);
+  const list = async () => (await engine.snapshot()).landings;
+  assert.deepEqual((await list())[0].squares.map((s) => s.state), ["in", "in", "in", "open", "open", "open", "failed"]);
+  gh.landings = async () => { throw new Error("no search"); };
+  await engine.refresh({ force: true });
+  assert.match((await engine.snapshot()).error, /no search/);
+  assert.equal((await list()).length, 1, "keeps the last known list");
+  await engine.hideLanding("acme/ui-kit#77");
+  assert.equal((await list()).length, 0);
+});
+
+test("back from holiday: only after days without a click", async (t) => {
+  const { engine } = await setup(t);
+  const away = async () => (await engine.snapshot()).away;
+  const now = Date.now();
+  assert.equal(await away(), null, "first use");
+  await engine.here(now - AWAY_MS + 60_000);
+  assert.equal(await away(), null, "a long weekend");
+  await engine.back(now - AWAY_MS - 60_000);
+  assert.equal((await away()).from, new Date(now - AWAY_MS - 60_000).toISOString());
+  await engine.here(now);
+  assert.ok(await away(), "stays until you go to the board");
+  await engine.back();
+  assert.equal(await away(), null);
+  await assert.rejects(engine.away("oops"));
+  await assert.rejects(engine.away(new Date(now + 86_400_000).toISOString()));
+  await engine.away("2026-01-02");
+  assert.equal((await away()).from, "2026-01-02T00:00:00.000Z");
+});
+
+test("after a holiday: details that were not asked stay only while nothing came in", async (t) => {
+  const { engine } = await setup(t);
+  const { store } = await engine.context();
+  const state = structuredClone(await engine.load(store));
+  const [first, second] = Object.values(state.items).filter((i) => i.thread && i.number && i.detailsOk && !i.mine && !i.review);
+  first.detailsFor = first.thread.updatedAt;
+  second.detailsFor = "2026-01-01T00:00:00Z";
+  engine.merge(state, null, null, null, new Map(), new Set());
+  assert.equal(state.items[first.key].detailsOk, true);
+  assert.equal(state.items[second.key].detailsOk, false);
+  engine.merge(state, null, null, null, new Map(), new Set([first.key]));
+  assert.equal(state.items[first.key].detailsOk, false, "asked, but no answer");
 });

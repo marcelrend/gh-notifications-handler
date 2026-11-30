@@ -23,7 +23,11 @@ export async function startServer({ engine, jobs = null, notifier = null, ask = 
       jobs?.prepareAll().catch(() => {});
       return result;
     },
-    skip: ({ keys }) => engine.skip((Array.isArray(keys) ? keys : []).map(String)),
+    skip: ({ keys, quiet }) => engine.skip((Array.isArray(keys) ? keys : []).map(String), { quiet: quiet === true }),
+    here: () => engine.here(),
+    away: ({ since }) => engine.away(String(since)),
+    back: () => engine.back(),
+    hideLanding: ({ key }) => engine.hideLanding(String(key)),
     mute: ({ key, id }) => engine.mute(String(key), String(id)),
     unmute: ({ ruleId, ids }) => engine.unmute(String(ruleId), (Array.isArray(ids) ? ids : []).slice(0, 100).map(String)),
     ignoreStuck: ({ keys }) => engine.ignoreStuck((Array.isArray(keys) ? keys : []).map(String)),

@@ -3,7 +3,8 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { FakeGitHub } from "./fake.mjs";
 import { GitHub, endpoints, findToken } from "./github.mjs";
-import { BUCKETS, candidates, classify, groupOf, lane, matches, mutes, person, protection, stuck, suggestions, validateRule, waitingOn } from "./rules.mjs";
+import { finished, squares } from "./landing.mjs";
+import { BUCKETS, candidates, classify, groupOf, lane, matches, mutes, offHook, person, protection, stuck, suggestions, validateRule, waitingOn } from "./rules.mjs";
 import { Repos } from "./repos.mjs";
 import { Store } from "./store.mjs";
 
@@ -30,10 +31,17 @@ export const DEFAULT_SETTINGS = {
 const EMPTY = {
   items: {}, done: {}, dismissed: {}, seen: {}, opened: {}, log: [], proposals: [], ignoredSuggestions: [], lastRefresh: 0, error: null, viewer: null, learnedAt: null, notified: null,
   stuck: [], stuckAt: 0, stuckFor: "", stuckError: null, ignoredStuck: {},
+  looks: {}, landings: [], landingsAt: 0, landingsError: null, hiddenLandings: {}, here: null, away: null,
 };
 const KEEP_MS = 12 * 7 * 86_400_000;
 const STUCK_EVERY = 10 * 60_000;
 const MAX_STUCK_REPOS = 100;
+const LANDING_DAYS = 14;
+const MAX_LOOKS = 10;
+const MAX_DETAILS = 300;
+// Longer than a long weekend.
+export const AWAY_MS = 4 * 86_400_000;
+const OFF_PILE = { id: "off", icon: "check", name: "Off the hook" };
 const DEMO_BOTS = { aiReviewer: "checker[bot]", updateBot: "renew[bot]", updateRepos: "acme/shop" };
 const CLEARING = ["done", "unsubscribe"];
 
@@ -50,6 +58,20 @@ function signal(item, me) {
   const asked = item.review === "direct" ? (item.reviewers ?? []).find((r) => r.name === me)?.since : null;
   const said = item.review ? null : (item.changes ?? []).filter((c) => c.human && c.text).at(-1)?.at;
   return [item.review, asked, item.replied?.at, said].filter(Boolean).join(" ") || item.reason || "new";
+}
+
+// What is new since you reviewed it. Null: you did not, or it is not open.
+function look(item, saved) {
+  if (item.type !== "PullRequest" || item.mine || !item.myReview || (item.state !== "open" && item.state !== "draft")) return null;
+  const { oid, at, forced } = item.myReview;
+  const fits = saved && saved.from === oid && saved.to === item.head;
+  const files = oid && oid === item.head ? 0 : fits ? saved.total : null;
+  const base = String(item.url ?? "").replace(/\/pull\/\d+$/, "");
+  return {
+    at, files, names: fits ? saved.files ?? [] : [], partial: Boolean(fits && saved.partial), remarks: item.myRemarks ?? { done: 0, moved: 0, open: 0 },
+    // After a force push the old commit is no longer part of the PR.
+    url: files && item.url ? (forced ? `${base}/compare/${oid}..${item.head}` : `${item.url}/files/${oid}..${item.head}`) : null,
+  };
 }
 
 export class Engine {
@@ -129,6 +151,7 @@ export class Engine {
     let mine = null;
     let reviews = null;
     let details = null;
+    let asked = [];
     let viewer = null;
     try {
       const gh = await this.client(ctx);
@@ -149,7 +172,11 @@ export class Engine {
       for (const i of Object.values(before.items)) {
         if (i.number && !i.key.startsWith("thread:") && !refs.has(i.key)) want(i.key, i.repo, i.number, i.type, baseline(i.key, i.thread?.lastReadAt));
       }
-      details = await gh.enrich([...refs.values()].slice(0, 300));
+      // After a holiday there can be more than fits. What is unknown comes first, then what people wait for.
+      const urgent = new Set([...(mine ?? []), ...(reviews ?? [])].map((p) => `${p.repo}#${p.number}`));
+      const turn = (r) => (!before.items[r.key]?.detailsOk ? 0 : urgent.has(r.key) ? 1 : 2);
+      asked = [...refs.values()].sort((a, b) => turn(a) - turn(b)).slice(0, MAX_DETAILS);
+      details = await gh.enrich(asked);
     } catch (error) {
       problem = error.message;
       // The login may have been renewed: read the token again next time.
@@ -160,10 +187,14 @@ export class Engine {
       state.error = problem;
       state.lastRefresh = Date.now();
       state.viewer = viewer ?? state.viewer;
-      if (details) this.merge(state, inbox, mine, reviews, details);
+      if (details) this.merge(state, inbox, mine, reviews, details, new Set(asked.map((r) => r.key)));
     });
 
-    if (details) await this.findStuck(ctx, force);
+    if (details) {
+      await this.findLooks(ctx);
+      await this.findStuck(ctx, force);
+      await this.findLandings(ctx, force);
+    }
     // Never clear anything based on a half-loaded inbox.
     const cleared = problem || !details ? [] : await this.runRules(ctx);
     return { cleared: cleared.length, error: problem };
@@ -196,6 +227,72 @@ export class Engine {
     });
   }
 
+  // For PRs you reviewed before: which files changed since. Only asked when there are new commits.
+  async findLooks({ settings, store }) {
+    const before = await this.load(store);
+    const fits = (i) => i.type === "PullRequest" && !i.mine && i.state === "open" && i.myReview?.oid && i.head && i.head !== i.myReview.oid && (i.review || i.thread);
+    const all = Object.values(before.items).filter(fits);
+    const missing = all.filter((i) => before.looks[i.key]?.from !== i.myReview.oid || before.looks[i.key]?.to !== i.head);
+    const found = {};
+    const gh = await this.client({ settings, store });
+    for (const i of missing.slice(0, MAX_LOOKS)) {
+      // Without an answer the tile simply does not show it.
+      const result = await gh.changedFiles(i.repo, i.number, i.myReview.oid).catch(() => undefined);
+      if (result !== undefined) found[i.key] = { from: i.myReview.oid, to: i.head, ...(result ?? { total: null }) };
+    }
+    const keep = new Set(all.map((i) => i.key));
+    if (!Object.keys(found).length && Object.keys(before.looks).every((k) => keep.has(k))) return;
+    await this.change(store, (s) => void (s.looks = Object.fromEntries(Object.entries({ ...s.looks, ...found }).filter(([key]) => keep.has(key)))));
+  }
+
+  // Where your merged PRs landed. A side list, like the stuck updates.
+  async findLandings(ctx, force) {
+    const before = await this.load(ctx.store);
+    if (!force && Date.now() - before.landingsAt < STUCK_EVERY) return;
+    let found = null;
+    let problem = null;
+    try {
+      found = await (await this.client(ctx)).landings(Date.now() - LANDING_DAYS * 86_400_000);
+    } catch (error) {
+      problem = `Where it landed: ${error.message}`;
+    }
+    await this.change(ctx.store, (s) => {
+      Object.assign(s, { landingsAt: Date.now(), landingsError: problem });
+      if (!found) return;
+      s.landings = found;
+      const known = new Set(found.map((l) => l.key));
+      s.hiddenLandings = Object.fromEntries(Object.entries(s.hiddenLandings).filter(([key]) => known.has(key)));
+    });
+  }
+
+  async hideLanding(key) {
+    const { store } = await this.context();
+    await this.change(store, (s) => void (s.hiddenLandings[key] = true));
+  }
+
+  // ---- back from holiday -----------------------------------------------
+
+  // The page tells when you really use it. Only looking at an open tab does not count.
+  async here(now = Date.now()) {
+    const { store } = await this.context();
+    await this.change(store, (s) => {
+      if (!s.away && s.here && now - s.here > AWAY_MS) s.away = { from: new Date(s.here).toISOString() };
+      s.here = now;
+    });
+  }
+
+  async away(since) {
+    const from = Date.parse(since);
+    if (Number.isNaN(from) || from > Date.now()) throw new Error("Choose a day in the past.");
+    const { store } = await this.context();
+    await this.change(store, (s) => void (s.away = { from: new Date(from).toISOString() }));
+  }
+
+  async back(now = Date.now()) {
+    const { store } = await this.context();
+    await this.change(store, (s) => void Object.assign(s, { away: null, here: now }));
+  }
+
   // Hides it until it is stuck for another reason.
   async ignoreStuck(keys) {
     const { store } = await this.context();
@@ -204,7 +301,7 @@ export class Engine {
     });
   }
 
-  merge(state, inbox, mine, reviews, details) {
+  merge(state, inbox, mine, reviews, details, asked = null) {
     const { items } = state;
     const ensure = (key, repo, number, type) => (items[key] ??= blank(key, repo, number, type));
 
@@ -232,8 +329,9 @@ export class Engine {
     }
     for (const i of Object.values(items)) {
       const found = details.get(i.key);
-      if (found) Object.assign(i, found, { updatedAt: later(found.updatedAt, i.thread?.updatedAt) });
-      else if (i.number) i.detailsOk = false;
+      if (found) Object.assign(i, found, { updatedAt: later(found.updatedAt, i.thread?.updatedAt), detailsFor: i.thread?.updatedAt ?? null });
+      // Not asked this time: what we know is only still right when nothing came in.
+      else if (i.number && !(asked && !asked.has(i.key) && i.detailsFor === (i.thread?.updatedAt ?? null))) i.detailsOk = false;
       if (!i.thread && !i.mine && !i.review && !i.pinned) delete items[i.key];
     }
     const oldest = Date.now() - KEEP_MS;
@@ -269,7 +367,8 @@ export class Engine {
   // ---- clearing --------------------------------------------------------
 
   // `by` is "you", "rule" or "ai". Only "you" may clear a protected item.
-  async act(key, action, { by, rule = null, why = "", skip = false }) {
+  // `quiet`: not a lesson. You cleared it because it was settled, not because you do not care about such things.
+  async act(key, action, { by, rule = null, why = "", skip = false, quiet = false }) {
     if (!CLEARING.includes(action)) throw new Error("Unknown action.");
     const ctx = await this.context();
     const gh = await this.client(ctx);
@@ -285,6 +384,7 @@ export class Engine {
       if (verdict.bucket !== "hidden") return { ok: false, reason: `Kept, because ${verdict.blocked ?? "the rule no longer matches"}.` };
     }
 
+    const settled = quiet || Boolean(offHook(item));
     let warning = null;
     if (item.thread) {
       try {
@@ -318,7 +418,7 @@ export class Engine {
         if (!live.mine && !live.review) delete s.items[key];
       }
       s.log.unshift({
-        id: randomUUID(), at: now, key, title: item.title, url: item.url, action, by, skip, why: why || rule?.name || "",
+        id: randomUUID(), at: now, key, title: item.title, url: item.url, action, by, skip: skip && !settled, quiet: settled, why: why || rule?.name || "",
         ruleId: rule?.id ?? null, threadId: item.thread?.id ?? null, opened: Boolean(s.opened[key]), item: brief(item), copy: item,
       });
       s.log = s.log.slice(0, 500).map((e, n) => (n < 200 ? e : { ...e, copy: undefined }));
@@ -327,17 +427,17 @@ export class Engine {
   }
 
   // You do not care about these. Clears them and remembers it, so AI can learn from it.
-  async skip(keys) {
+  async skip(keys, { quiet = false } = {}) {
     const done = [];
     let reason = null;
     for (const key of keys.slice(0, 100)) {
-      const result = await this.act(key, "done", { by: "you", skip: true });
+      const result = await this.act(key, "done", { by: "you", skip: true, quiet });
       if (result.ok) done.push(key);
       else reason = result.reason;
     }
     const { store } = await this.context();
     const log = (await this.load(store)).log;
-    return { ok: done.length > 0, reason, ids: done.map((key) => log.find((e) => e.key === key && e.skip)?.id).filter(Boolean) };
+    return { ok: done.length > 0, reason, ids: done.map((key) => log.find((e) => e.key === key && !e.restored)?.id).filter(Boolean) };
   }
 
   // A "Not interested in" button: makes a rule and applies it right away.
@@ -597,6 +697,7 @@ export class Engine {
       if (verdict.bucket === "hidden" && verdict.rule.auto && !item.thread && !item.pinned) continue;
       if (verdict.rule) counts[verdict.rule.id] = (counts[verdict.rule.id] ?? 0) + 1;
       const bucket = item.pinned && verdict.bucket === "hidden" ? "rest" : verdict.bucket;
+      const off = bucket === "rest" ? offHook(item) : null;
       const card = cards[item.key];
       const remarks = cards[`${item.key} remarks`];
       out[bucket].push({
@@ -604,7 +705,8 @@ export class Engine {
         author: item.author, labels: item.labels, state: item.state, ci: item.ci ?? null, updatedAt: item.updatedAt, changes: item.changes,
         hasThread: Boolean(item.thread), pinned: item.pinned, parked, mine: item.mine, review: item.review, protected: protection(item),
         why: verdict.why, score: verdict.score, ask: verdict.ask, rule: verdict.rule && { name: verdict.rule.name, action: verdict.rule.action },
-        person: person(item, state.viewer), signal: signal(item, state.viewer), replied: item.replied ?? null, group: groupOf(item), candidates: candidates(item),
+        person: person(item, state.viewer), signal: signal(item, state.viewer), replied: item.replied ?? null, off, origin: item.origin ?? null, group: off ? OFF_PILE : groupOf(item), known: item.detailsOk || !item.number,
+        look: look(item, state.looks[item.key]), candidates: candidates(item),
         aiReview: item.aiReview ?? null, mutes: mutes(item).map(({ id, label }) => ({ id, label })),
         card: card && card.stamp === item.updatedAt ? card.card : null,
         ...(item.mine ? {
@@ -616,6 +718,7 @@ export class Engine {
       });
     }
     for (const b of BUCKETS) out[b].sort((a, c) => a.parked - c.parked || c.score - a.score || Date.parse(a.person.since) - Date.parse(c.person.since));
+    const away = state.away ?? (state.here && now - state.here > AWAY_MS ? { from: new Date(state.here).toISOString() } : null);
     const proposals = [];
     for (const p of state.proposals.filter((p) => p.kind === "rule")) {
       const now = Object.values(state.items).filter((i) => matches(p.rule, i));
@@ -633,7 +736,10 @@ export class Engine {
       log: state.log.slice(0, 60).map(({ copy, item, ...e }) => ({ ...e, group: item ? groupOf(item) : null, canRestore: Boolean(copy) && !e.restored })),
       stuck: state.stuck.map((p) => ({ key: p.key, repo: p.repo, title: p.title, url: p.url, createdAt: p.createdAt, why: stuck(p, now) }))
         .filter((p) => p.why && state.ignoredStuck[p.key] !== p.why).sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)),
-      lastRefresh: state.lastRefresh, error: state.error ?? state.stuckError,
+      landings: state.landings.filter((l) => !state.hiddenLandings[l.key]).map(({ updates, ...l }) => ({ ...l, squares: squares(updates) }))
+        .filter((l) => !finished(l.squares, now)).sort((a, b) => Date.parse(b.mergedAt) - Date.parse(a.mergedAt)).slice(0, 6),
+      away: away && { from: away.from, gone: state.log.filter((e) => e.by === "rule" && e.at >= away.from).length },
+      lastRefresh: state.lastRefresh, error: state.error ?? state.stuckError ?? state.landingsError,
     };
   }
 

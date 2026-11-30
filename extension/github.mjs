@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import tls from "node:tls";
 import { promisify } from "node:util";
+import { brings } from "./landing.mjs";
 import { findOrigin, isBump } from "./origin.mjs";
 
 const run = promisify(execFile);
@@ -86,6 +87,9 @@ const ISSUE_TYPES = "ISSUE_COMMENT,CLOSED_EVENT,REOPENED_EVENT,LABELED_EVENT,ASS
 
 const CHUNK = 10;
 const NAME = /^[\w.-]+$/;
+const SHA = /^[0-9a-f]{40,64}$/;
+const UPDATE = `fragment update on PullRequest{number title url body headRefName state createdAt mergedAt mergeable author{login __typename}
+  repository{nameWithOwner} commits(last:1){nodes{commit{statusCheckRollup{state}}}}}`;
 
 export class GitHub {
   constructor({ host, token }) {
@@ -240,8 +244,11 @@ export class GitHub {
     const talk = "comments(last:30){nodes{author{login __typename} createdAt bodyText}}";
     const body = pr
       ? `number title url body headRefName state isDraft createdAt updatedAt reviewDecision mergeable author{login __typename} ${talk}
-         early:comments(first:10){nodes{author{login __typename}}} reviews(last:30){nodes{author{login __typename}}}
-         reviewThreads(last:50){totalCount nodes{isResolved start:comments(first:1){nodes{author{login __typename}}} comments(last:10){nodes{author{login __typename} createdAt bodyText}}}}
+         headRefOid mergedBy{login}
+         early:comments(first:10){nodes{author{login __typename}}} reviews(last:30){nodes{author{login __typename} state submittedAt}}
+         ${this.login ? `own:reviews(last:5,author:${JSON.stringify(this.login)}){nodes{submittedAt commit{oid}}}` : ""}
+         forced:timelineItems(last:1,itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT]){nodes{...on HeadRefForcePushedEvent{createdAt}}}
+         reviewThreads(last:50){totalCount nodes{isResolved isOutdated start:comments(first:1){nodes{author{login __typename}}} comments(last:10){nodes{author{login __typename} createdAt bodyText}}}}
          labels(first:10){nodes{name}} reviewRequests(first:10){nodes{${REVIEWER}}}
          commits(last:1){nodes{commit{statusCheckRollup{state}}}}
          asked:timelineItems(last:20,itemTypes:[REVIEW_REQUESTED_EVENT]){nodes{...on ReviewRequestedEvent{createdAt actor{login __typename} ${REVIEWER}}}}
@@ -296,6 +303,70 @@ export class GitHub {
       { owner, name, number: Number(number) },
     );
     return openRemarks(data.repository.pullRequest, login, this.bots);
+  }
+
+  // Which files of a PR differ from what you reviewed. Compares the files themselves, so it also works after a force push.
+  // Null: that commit is gone.
+  async changedFiles(repo, number, from) {
+    if (!SHA.test(from)) return null;
+    const [owner, name] = repo.split("/").map(encodeURIComponent);
+    const files = [];
+    let more = true;
+    for (let page = 1; more && page <= 3; page += 1) {
+      const answer = await this.rest("GET", `/repos/${owner}/${name}/pulls/${Number(number)}/files?per_page=100&page=${page}`);
+      files.push(...answer.data);
+      more = answer.more;
+    }
+    const changed = [];
+    for (let i = 0; i < Math.max(1, files.length); i += 50) {
+      const chunk = files.slice(i, i + 50);
+      const { repository } = await this.graphql(
+        `query($owner:String!,$name:String!){repository(owner:$owner,name:$name){there:object(oid:${JSON.stringify(from)}){__typename}
+          ${chunk.map((f, n) => `f${n}:object(expression:${JSON.stringify(`${from}:${f.filename}`)}){oid}`).join("\n")}}}`,
+        { owner: repo.split("/")[0], name: repo.split("/")[1] },
+      );
+      if (!repository?.there) return null;
+      chunk.forEach((f, n) => {
+        const old = repository[`f${n}`]?.oid ?? null;
+        if (f.status === "removed" ? old : old ? old !== f.sha : f.status !== "modified") changed.push(f.filename);
+      });
+    }
+    return { files: changed.slice(0, 50), total: changed.length, partial: more };
+  }
+
+  // Your merged PRs, with the update PRs in other repos that bring them in.
+  async landings(since) {
+    const day = new Date(since).toISOString().slice(0, 10);
+    const { search } = await this.graphql(
+      `query($q:String!){search(type:ISSUE,query:$q,first:25){nodes{...on PullRequest{number title url mergedAt repository{nameWithOwner}
+        timelineItems(last:80,itemTypes:[CROSS_REFERENCED_EVENT]){nodes{...on CrossReferencedEvent{source{__typename ...update}}}}}}}}${UPDATE}`,
+      { q: `is:pr is:merged author:@me merged:>=${day} sort:updated-desc` },
+    );
+    const prs = search.nodes.filter((n) => n?.mergedAt).map((n) => ({
+      key: `${n.repository.nameWithOwner}#${n.number}`, repo: n.repository.nameWithOwner, number: n.number, title: n.title, url: n.url, mergedAt: n.mergedAt,
+      updates: n.timelineItems.nodes.map((e) => e?.source).filter((s) => s?.__typename === "PullRequest").map((s) => ({ ...this.update(s), named: true })),
+    }));
+    // An update PR does not always name yours, so also look for the repo in titles.
+    const repos = [...new Set(prs.map((p) => p.repo))].filter((r) => r.split("/").every((part) => NAME.test(part))).slice(0, 8);
+    if (repos.length) {
+      const data = await this.graphql(`query{${repos.map((repo, n) =>
+        `r${n}:search(type:ISSUE,query:${JSON.stringify(`is:pr in:title "${repo.split("/")[1]}" created:>=${day} sort:created-desc`)},first:50){nodes{...update}}`).join("\n")}}${UPDATE}`);
+      for (const pr of prs) {
+        for (const node of data[`r${repos.indexOf(pr.repo)}`]?.nodes ?? []) {
+          if (node?.number && !pr.updates.some((u) => u.url === node.url)) pr.updates.push(this.update(node));
+        }
+      }
+    }
+    for (const pr of prs) pr.updates = pr.updates.filter((u) => brings(pr, u, this.host)).map(({ body, ...u }) => u);
+    return prs.filter((p) => p.updates.length);
+  }
+
+  update(node) {
+    return {
+      repo: node.repository.nameWithOwner, number: node.number, title: node.title, url: node.url, body: node.body, branch: node.headRefName, bot: isAnyBot(node.author, this.bots),
+      state: node.state, createdAt: node.createdAt, mergedAt: node.mergedAt ?? null, mergeable: node.mergeable ?? null,
+      ci: CI[node.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state] ?? null,
+    };
   }
 
   // Open PRs by one author. Reads the repos themselves, so it also works for apps that search cannot find.
@@ -370,7 +441,7 @@ const CI = { SUCCESS: "passed", FAILURE: "failed", ERROR: "failed", PENDING: "pe
 // A bot is "name" in one API and "name[bot]" in the other.
 const plainLogin = (login) => String(login ?? "").trim().toLowerCase().replace(/^@/, "").replace(/\[bot\]$/, "");
 export const sameLogin = (a, b) => plainLogin(a) !== "" && plainLogin(a) === plainLogin(b);
-const isAnyBot = (actor, names = []) => !actor || actor.__typename === "Bot" || /\[bot\]$|-bot$/i.test(actor.login) || names.some((n) => sameLogin(n, actor.login));
+export const isAnyBot = (actor, names = []) => !actor || actor.__typename === "Bot" || /\[bot\]$|-bot$/i.test(actor.login) || names.some((n) => sameLogin(n, actor.login));
 const reviewerName = (r) => r?.login ?? r?.name ?? "someone";
 
 // The newest answer by a person to something you wrote. In a review thread that is any later comment.
@@ -406,6 +477,14 @@ function aiReview(node, name) {
   };
 }
 
+// The inline remarks you started: resolved, unresolved but the code there changed, or untouched.
+function remarksOf(node, login) {
+  const mine = (node.reviewThreads?.nodes ?? []).filter((t) => t && (t.start?.nodes?.[0] ?? t.comments?.nodes?.[0])?.author?.login === login);
+  const done = mine.filter((t) => t.isResolved).length;
+  const moved = mine.filter((t) => !t.isResolved && t.isOutdated).length;
+  return { done, moved, open: mine.length - done - moved };
+}
+
 export function detail(node, ref, login, { aiReviewer = "", bots = [] } = {}) {
   const isBot = (actor) => isAnyBot(actor, bots);
   const mention = new RegExp(`(^|[^\\w-])@${login.replace(/[^\w-]/g, "\\$&")}(?![\\w-])`, "i");
@@ -435,6 +514,8 @@ export function detail(node, ref, login, { aiReviewer = "", bots = [] } = {}) {
   const bot = isBot(node.author);
   const about = { title: node.title, body: node.body, branch: node.headRefName, repo: ref.repo, host: URL.canParse(node.url ?? "") ? new URL(node.url).host : "", bot };
   const pull = ref.type === "PullRequest" || node.headRefName !== undefined;
+  const others = (node.reviews?.nodes ?? []).filter((r) => r?.submittedAt && !isBot(r.author) && r.author.login !== login && r.author.login !== node.author?.login);
+  const myReview = (node.own?.nodes ?? []).filter((r) => r?.submittedAt).at(-1);
   return {
     authorBot: bot,
     bump: pull && isBump(about),
@@ -450,8 +531,17 @@ export function detail(node, ref, login, { aiReviewer = "", bots = [] } = {}) {
     reviewDecision: node.reviewDecision ?? null,
     mergeable: node.mergeable ?? null,
     ci: CI[checks] ?? null,
+    head: node.headRefOid ?? null,
+    mergedBy: node.mergedBy?.login ?? null,
+    approvedBy: others.findLast((r) => r.state === "APPROVED")?.author.login ?? null,
+    reviewedBy: others.at(-1)?.author.login ?? null,
+    myReview: myReview ? {
+      at: myReview.submittedAt, oid: myReview.commit?.oid ?? null,
+      forced: (node.forced?.nodes ?? []).some((f) => Date.parse(f?.createdAt) > Date.parse(myReview.submittedAt)),
+    } : null,
+    myRemarks: pull ? remarksOf(node, login) : null,
     reviewers: (node.reviewRequests?.nodes ?? []).map(({ requestedReviewer: r }) => ({
-      name: reviewerName(r),
+      name: reviewerName(r), team: r?.__typename === "Team", me: r?.login === login,
       since: asked.filter((a) => a && reviewerName(a.requestedReviewer) === reviewerName(r)).at(-1)?.createdAt ?? node.createdAt,
     })),
     changes,

@@ -4,6 +4,7 @@ A calm, visual page for GitHub Enterprise notifications, across all your repos. 
 
 - **Waiting for you**: one tile per person who waits. Click it, act, and it moves on to the next one.
 - **Your delivery**: your own PRs as a line of stops. Checks, AI review (if you use one), review, merge. One phrase says where it is.
+- **Where it landed**: your merged PRs, with a square per repo that gets them.
 - **Stuck updates**: open PRs of your update bot that do not get in by themselves.
 - **The rest**: piles. Click ✕ on what you do not care about, then let AI learn from it.
 
@@ -65,6 +66,20 @@ With the logins in Settings, with or without `[bot]`:
   does not claim that all are resolved.
 - **Update bot**: checked every 10 minutes. Stuck means checks failed, a merge conflict, changes requested, checks that hang for a day,
   or open for 3 days. ✕ hides one until it is stuck for another reason. Drafts are skipped.
+
+## What sorts itself out
+
+| What | How it works |
+|---|---|
+| **Off the hook** | Your team was asked to review, and a colleague did it, or the PR is merged or closed. It moves to one pile. A PR you were asked for by name, were mentioned in, or reviewed yourself never goes there |
+| **Since your last look** | A PR you reviewed shows how many files changed since, and your remarks: green is resolved, blue has new code, an open square is untouched. **What's new** opens only those changes, also after a force push |
+| **Where it landed** | After you merge: a square per repo with an update PR that brings it in. Green is in, blue is open, orange is stuck. Looks back 14 days, checks every 10 minutes, and goes away a day after it is in everywhere |
+| **Back from holiday** | After 4 days without a click on the page, it opens with a few big cards instead of the board. Settled and Only updates go in one click, with Undo. In Settings you can start it yourself |
+
+- Files are compared with what they were in the commit you reviewed, so a merge of the main branch counts too if it touches files of the PR.
+- Where it landed knows an update PR by a link to your PR, or by the repo name in its title if it was opened after you merged.
+  Such a PR may bring in an older version, and an update without either is missed. Repos you cannot read are not shown.
+- Clearing from these lists is not a lesson for AI. Protected items, and items whose details could not be loaded, stay.
 
 ## Desktop notifications
 
