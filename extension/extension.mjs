@@ -56,7 +56,7 @@ const RULE_SCHEMA = {
 
 session = await joinSession({
   // The token is only read from the environment, never stored by this extension.
-  requestedEnvironmentVariables: [(await engine.settings().catch(() => null))?.tokenVariable ?? "GH_INBOX_TOKEN"],
+  requestedEnvironmentVariables: [(await engine.settings().catch(() => null))?.tokenVariable].filter(Boolean),
   canvases: [
     createCanvas({
       id: CANVAS_ID,

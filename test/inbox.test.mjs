@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { Engine } from "../extension/engine.mjs";
 import { FakeGitHub } from "../extension/fake.mjs";
-import { GitHub, detail, endpoints } from "../extension/github.mjs";
+import { GitHub, detail, endpoints, findToken } from "../extension/github.mjs";
 import { candidates, classify, glob, matches, titlePattern, validateRule } from "../extension/rules.mjs";
 import { startServer } from "../extension/server.mjs";
 
@@ -375,4 +375,33 @@ test("without a canvas the panel says so and refuses chat commands", async (t) =
   t.after(() => server.close());
   const page = await (await fetch(server.url)).text();
   assert.match(page, /name="inbox-chat" content="no"/);
+});
+
+test("the token comes from the gh login", { skip: process.platform === "win32" }, async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "inbox-gh-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const gh = path.join(dir, "gh");
+  const script = async (text) => {
+    await writeFile(gh, `#!/bin/sh\n${text}\n`);
+    await chmod(gh, 0o755);
+  };
+  await script('echo "$1 $2 $3 $4 [$GH_ENTERPRISE_TOKEN$GH_TOKEN]"');
+  process.env.GH_ENTERPRISE_TOKEN = "stale";
+  t.after(() => delete process.env.GH_ENTERPRISE_TOKEN);
+  assert.equal(await findToken("github.example.com", "", [path.join(dir, "missing"), gh]), "auth token --hostname github.example.com []");
+
+  await script("echo from-login");
+  assert.equal(await findToken("github.example.com", "GH_INBOX_TOKEN", [gh]), "from-login");
+  await script('echo "no oauth token found for github.example.com" >&2; exit 1');
+  await assert.rejects(findToken("github.example.com", "", [gh]), /no oauth token found.*gh auth login --hostname github\.example\.com/);
+  await assert.rejects(findToken("github.example.com", "", [path.join(dir, "missing")]), /gh program was not found/);
+  await assert.rejects(findToken("github.example.com", "NOT_SET_ANYWHERE", [gh]), /NOT_SET_ANYWHERE is not set/);
+});
+
+test("an empty token variable can be saved", async (t) => {
+  const { engine } = await setup(t);
+  await engine.saveSettings({ tokenVariable: "OLD_TOKEN" });
+  await engine.saveSettings({ tokenVariable: "" });
+  assert.equal((await engine.settings()).tokenVariable, "");
+  await assert.rejects(engine.saveSettings({ tokenVariable: "not ok" }));
 });

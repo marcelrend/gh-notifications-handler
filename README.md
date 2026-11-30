@@ -16,8 +16,11 @@ node install.mjs
 1. Start a new session and type `/inbox-open`, or run the `start` command the installer prints.
 2. Click the link. Localhost links open in the Agents window's own browser. Add it to that browser's favorites.
 3. In the panel, open Settings and enter your host.
-4. Token: a classic personal access token with `repo` and `read:org`, in the environment variable `GH_INBOX_TOKEN`.
-   Without it, the `gh` login for that host is used. The token is never saved. Restart the server after changing it.
+4. Log in once with GitHub CLI, on the machine where the server runs: `gh auth login --hostname github.example.com`.
+   The server reads the token from that login and never saves it.
+
+To use a token from an environment variable instead, enter its name under "Token variable" in Settings. It must be a classic
+token with `repo` and `read:org`. Restart the server after changing it (`stop`, then `start`).
 
 If the Agents window's browser is also turned off, the same link works in any browser.
 

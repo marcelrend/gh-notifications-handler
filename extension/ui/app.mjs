@@ -298,7 +298,7 @@ function drawSettings() {
   const s = state.settings;
   const inputs = {
     host: el("input", { type: "text", value: s.host, placeholder: "github.example.com" }),
-    tokenVariable: el("input", { type: "text", value: s.tokenVariable }),
+    tokenVariable: el("input", { type: "text", value: s.tokenVariable, placeholder: "empty: use the gh login" }),
     guidance: el("textarea", { value: s.guidance, placeholder: "I follow the reliability roadmap. Design releases rarely matter to me." }),
     reviewPrompt: el("textarea", { value: s.reviewPrompt }),
     maxAutoPerRefresh: el("input", { type: "number", min: 0, max: 200, value: s.maxAutoPerRefresh }),
@@ -312,7 +312,7 @@ function drawSettings() {
   }), "Saved. Press Refresh to apply.");
   return [el("h2", {}, "Settings"),
     field("GitHub host", "host", "Leave empty for pretend data."),
-    field("Token variable", "tokenVariable", "Environment variable with your token. Without it, the gh login for this host is used."),
+    field("Token variable", "tokenVariable", "Leave empty to use your gh login. Otherwise the name of an environment variable with a token."),
     field("What you care about", "guidance", "Plain words. The AI reads this when it sorts."),
     field("Review brief instructions", "reviewPrompt", "Paste your own review prompt here."),
     field("Let AI clear items itself", "aiActs", "Off: it only suggests. Review requests, mentions, assignments and your own PRs are always kept."),

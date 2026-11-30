@@ -8,7 +8,7 @@ import { Store } from "./store.mjs";
 
 export const DEFAULT_SETTINGS = {
   host: "", // empty: pretend data
-  tokenVariable: "GH_INBOX_TOKEN",
+  tokenVariable: "", // empty: the gh login for the host
   rulesPaused: false, // true: rules only sort, nothing is cleared
   aiActs: false, // false: AI suggests. true: AI may clear unprotected items
   maxAutoPerRefresh: 25,
@@ -52,7 +52,7 @@ export class Engine {
 
   async client({ settings, store }) {
     if (this.fixedClient) return this.fixedClient;
-    const id = settings.host || "demo";
+    const id = settings.host ? `${settings.host} ${settings.tokenVariable}` : "demo";
     if (this.cached?.id === id) return this.cached.client;
     let client;
     if (settings.host) {
@@ -123,6 +123,8 @@ export class Engine {
       details = await gh.enrich([...refs.values()].slice(0, 300));
     } catch (error) {
       problem = error.message;
+      // The login may have been renewed: read the token again next time.
+      if (error.status === 401) this.cached = null;
     }
 
     await this.change(store, (state) => {
@@ -411,7 +413,7 @@ export class Engine {
         next[name] = value;
       }
       if (next.host) endpoints(next.host);
-      if (next.tokenVariable !== undefined && !/^[A-Z_][A-Z0-9_]*$/.test(next.tokenVariable)) throw new Error("The token variable needs capitals, digits and underscores.");
+      if (next.tokenVariable && !/^[A-Z_][A-Z0-9_]*$/.test(next.tokenVariable)) throw new Error("The token variable needs capitals, digits and underscores.");
       if (next.maxAutoPerRefresh !== undefined && !(next.maxAutoPerRefresh >= 0 && next.maxAutoPerRefresh <= 200)) throw new Error("The limit must be 0 to 200.");
       await this.rootStore.write("settings.json", next);
     });

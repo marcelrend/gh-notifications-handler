@@ -1,5 +1,7 @@
 // GitHub Enterprise client: REST for notifications, GraphQL for "what changed".
 import { execFile } from "node:child_process";
+import os from "node:os";
+import path from "node:path";
 import tls from "node:tls";
 import { promisify } from "node:util";
 
@@ -21,15 +23,41 @@ export function endpoints(host) {
   return { rest: `https://${host}/api/v3`, graphql: `https://${host}/api/graphql` };
 }
 
-export async function findToken(host, variable) {
-  if (process.env[variable]) return process.env[variable];
-  try {
-    const { stdout } = await run("gh", ["auth", "token", "--hostname", host], { timeout: 10_000, windowsHide: true });
-    if (stdout.trim()) return stdout.trim();
-  } catch {
-    // Reported below.
+// The server may start without your login shell, so look beyond PATH too.
+function ghPrograms() {
+  const home = os.homedir();
+  if (process.platform === "win32") {
+    return ["gh", path.join(process.env.ProgramFiles ?? "C:\\Program Files", "GitHub CLI", "gh.exe")];
   }
-  throw new Error(`No token. Set ${variable}, or run "gh auth login --hostname ${host}".`);
+  return [
+    "gh", path.join(home, ".local/bin/gh"), path.join(home, "bin/gh"), "/usr/local/bin/gh", "/opt/homebrew/bin/gh",
+    "/home/linuxbrew/.linuxbrew/bin/gh", "/snap/bin/gh",
+  ];
+}
+
+// Uses the gh login. Token variables are hidden from gh, because it would prefer them over the login.
+async function ghToken(host, programs) {
+  const env = { ...process.env };
+  for (const name of ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]) delete env[name];
+  for (const program of programs) {
+    try {
+      const { stdout } = await run(program, ["auth", "token", "--hostname", host], { env, timeout: 15_000, windowsHide: true });
+      if (stdout.trim()) return stdout.trim();
+      throw new Error(`gh has no token for ${host}.`);
+    } catch (error) {
+      if (error.code === "ENOENT" || error.code === "EACCES") continue;
+      const said = error.killed ? "gh did not answer in time." : String(error.stderr || error.message).trim().split("\n")[0];
+      throw new Error(`The gh login for ${host} did not work: ${said} Try: gh auth login --hostname ${host}`);
+    }
+  }
+  throw new Error("The gh program was not found. Install GitHub CLI where the inbox server runs, then restart the server.");
+}
+
+export async function findToken(host, variable = "", programs = ghPrograms()) {
+  if (variable && process.env[variable]) return process.env[variable];
+  // Earlier versions saved GH_INBOX_TOKEN as the default name, so unset means: use the login.
+  if (!variable || variable === "GH_INBOX_TOKEN") return ghToken(host, programs);
+  throw new Error(`${variable} is not set for the inbox server. Set it and restart, or empty "Token variable" in Settings to use the gh login.`);
 }
 
 const REVIEWER = "requestedReviewer{__typename ...on User{login} ...on Team{name}}";
@@ -83,7 +111,10 @@ export class GitHub {
     if (poll) this.pollSeconds = poll;
     if (!response.ok) {
       const detail = await response.json().then((j) => j.message, () => "");
-      const error = new Error(`GitHub answered ${response.status} to ${method} ${route.split("?")[0]}. ${detail ?? ""}`.trim());
+      const hint = response.status === 403 && route.startsWith("/notifications")
+        ? ` The token may lack access. For a gh login, try: gh auth refresh --hostname ${this.host} --scopes notifications`
+        : "";
+      const error = new Error(`GitHub answered ${response.status} to ${method} ${route.split("?")[0]}. ${detail ?? ""}`.trim() + hint);
       error.status = response.status;
       throw error;
     }
@@ -103,7 +134,9 @@ export class GitHub {
       },
       body: JSON.stringify({ query, variables }),
     });
-    if (!response.ok) throw new Error(`GitHub answered ${response.status} to a GraphQL query.`);
+    if (!response.ok) {
+      throw Object.assign(new Error(`GitHub answered ${response.status} to a GraphQL query.`), { status: response.status });
+    }
     const json = await response.json();
     if (!json.data) throw new Error(`GraphQL: ${json.errors?.[0]?.message ?? "no data"}`);
     return json.data;
@@ -231,10 +264,10 @@ export class GitHub {
   }
 
   async pr(repo, number) {
-    const path = `/repos/${repo.split("/").map(encodeURIComponent).join("/")}/pulls/${Number(number)}`;
+    const route = `/repos/${repo.split("/").map(encodeURIComponent).join("/")}/pulls/${Number(number)}`;
     const [{ data: pull }, { data: files }] = await Promise.all([
-      this.rest("GET", path),
-      this.rest("GET", `${path}/files?per_page=100`),
+      this.rest("GET", route),
+      this.rest("GET", `${route}/files?per_page=100`),
     ]);
     return {
       title: pull.title,
