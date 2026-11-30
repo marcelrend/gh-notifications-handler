@@ -97,6 +97,28 @@ export class FakeAi {
       ];
       return JSON.stringify({ remarks: ids.map((id, i) => ({ id, ...answers[i % 3] })) });
     }
+    if (prompt.startsWith("JOB: self review")) {
+      if (!prompt.includes("acme/billing")) return '{"findings": []}';
+      return JSON.stringify({ findings: [{ gist: "Negative amounts round the wrong way", explain: "-0.5 becomes 0, credit notes end up one cent off.", verdict: "fix", edits: [{ file: "src/round.ts", find: "Math.round(v)", replace: "Math.sign(v) * Math.round(Math.abs(v))" }] }] });
+    }
+    if (prompt.startsWith("JOB: comments")) {
+      const answers = {
+        "ai-1": { gist: "Tenant can be missing", explain: "Requests without a tenant would crash.", verdict: "fix", reply: "Requests without a tenant are now refused.", edits: [{ file: "src/search/limits.ts", find: "request.tenantId", replace: "request.tenantId ?? reject()" }] },
+        "ai-2": { gist: "Limit is released by a timer", explain: "The timer does it, so this is not a problem.", verdict: "reply", reply: "The limiter releases itself after a minute." },
+        tenant: { gist: "Limit per tenant, not globally", explain: "One busy tenant now blocks everyone.", verdict: "fix", reply: "Good point, the limit is now counted per tenant.", edits: [{ file: "src/search/limits.ts", find: "limiter.take(GLOBAL_KEY)", replace: "limiter.take(request.tenantId)" }] },
+        enough: { gist: "Is 100 per minute enough?", explain: "The busiest tenant peaks at 62 per minute.", verdict: "reply", reply: "The busiest tenant peaks at 62 per minute, so 100 leaves room." },
+        "old-limit": {
+          gist: "Keep the old limit too?", explain: "There is already a limit per address. Both would work together.", verdict: "discuss", question: "Keep the old limit too?", pick: null,
+          options: [{ label: "Yes, keep", reply: "Yes, I keep it as a second line of defence." }, { label: "No, replace", reply: "No, the new one replaces it.", edits: [{ file: "src/search/limits.ts", find: "oldLimit();", replace: "" }] }],
+        },
+      };
+      const told = /"told": "[^"]/.test(prompt);
+      return JSON.stringify({ comments: [...prompt.matchAll(/"id": "([^"]+)"/g)].map((m) => ({ id: m[1], ...(told ? { gist: "Done the way you said", explain: "", verdict: "reply", reply: "I changed it as discussed." } : answers[m[1]]) })) });
+    }
+    if (prompt.startsWith("JOB: checks")) {
+      return JSON.stringify({ gist: "Test still expects 60", explain: "The limit is now 100.", verdict: "fix", edits: [{ file: "test/limits.test.ts", find: "toBe(60)", replace: "toBe(100)" }] });
+    }
+    if (prompt.startsWith("JOB: conflict")) return '{"gist": "", "explain": "", "sure": true, "solved": []}';
     if (prompt.startsWith("JOB: learn")) {
       return JSON.stringify({
         rules: [

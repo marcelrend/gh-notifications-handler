@@ -1,8 +1,10 @@
 // Connects GitHub, the rules and the saved state. Every change goes through here.
 import { randomUUID } from "node:crypto";
 import path from "node:path";
+import { shipView } from "./agent.mjs";
 import { FakeGitHub } from "./fake.mjs";
 import { GitHub, endpoints, findToken } from "./github.mjs";
+import { MAX_LEVEL } from "./levels.mjs";
 import { finished, squares } from "./landing.mjs";
 import { BUCKETS, candidates, classify, groupOf, lane, matches, mutes, offHook, person, protection, stuck, suggestions, validateRule, waitingOn } from "./rules.mjs";
 import { Repos } from "./repos.mjs";
@@ -21,6 +23,8 @@ export const DEFAULT_SETTINGS = {
   aiReviewer: "", // login of the bot that comments on PRs
   updateBot: "", // login of the bot that opens update PRs
   updateRepos: "", // where to look for them. Empty: the repos you cloned
+  levelAi: 3, // how far the agent goes alone, 1 to 5
+  levelPeople: 1, // the same for people's comments, 1 to 3
   guidance: "", // plain words for the AI
   reviewPrompt:
     "Give me a short review brief. 1) What behaves differently for users or callers. 2) Why. " +
@@ -137,6 +141,25 @@ export class Engine {
   refresh({ force = false } = {}) {
     this.running ??= this.refreshNow(force).finally(() => (this.running = null));
     return this.running;
+  }
+
+  // Milliseconds between two refreshes by itself. GitHub may ask for more than a minute.
+  gap() {
+    return Math.max(60, this.every ?? 0, this.cached?.client.pollSeconds ?? 60) * 1000;
+  }
+
+  // Refreshes exactly when the last one is old enough, also after you clicked Refresh in between.
+  keepFresh(seconds, after = () => {}, look = 3000) {
+    this.every = seconds;
+    return setInterval(async () => {
+      try {
+        const { store } = await this.context();
+        if (this.running || Date.now() - (await this.load(store)).lastRefresh < this.gap()) return;
+        if (!(await this.refresh())?.skipped) after();
+      } catch {
+        // Tried again at the next look.
+      }
+    }, look);
   }
 
   async refreshNow(force) {
@@ -673,6 +696,9 @@ export class Engine {
       if (odd) throw new Error(`"${odd}" must look like owner/repo.`);
       if (next.host) endpoints(next.host);
       if (next.tokenVariable && !/^[A-Z_][A-Z0-9_]*$/.test(next.tokenVariable)) throw new Error("The token variable needs capitals, digits and underscores.");
+      for (const [name, max] of [["levelAi", MAX_LEVEL.ai], ["levelPeople", MAX_LEVEL.person]]) {
+        if (next[name] !== undefined && !(Number.isInteger(next[name]) && next[name] >= 1 && next[name] <= max)) throw new Error(`The level must be 1 to ${max}.`);
+      }
       if (next.maxAutoPerRefresh !== undefined && !(next.maxAutoPerRefresh >= 0 && next.maxAutoPerRefresh <= 200)) throw new Error("The limit must be 0 to 200.");
       await this.rootStore.write("settings.json", next);
     });
@@ -685,6 +711,7 @@ export class Engine {
     const state = await this.load(store);
     const rules = await this.rules();
     const cards = await store.read("cards.json", {});
+    const agent = shipView(await store.read("agent.json", {}));
     const out = Object.fromEntries(BUCKETS.map((b) => [b, []]));
     const counts = {};
     for (const item of Object.values(state.items)) {
@@ -712,7 +739,7 @@ export class Engine {
         ...(item.mine ? {
           lane: remarks?.remarks?.some((r) => !r.used) && remarks.stamp === item.updatedAt ? "act" : lane(item), waiting: waitingOn(item, now), reviewDecision: item.reviewDecision ?? null, mergeable: item.mergeable ?? null,
           feedback: item.reviewDecision === "CHANGES_REQUESTED" || item.changes.some((c) => c.human && c.text),
-          remarks: remarks && remarks.stamp === item.updatedAt ? remarks.remarks : null, copy: remarks?.copy ?? null,
+          remarks: remarks && remarks.stamp === item.updatedAt ? remarks.remarks : null, copy: remarks?.copy ?? null, ship: agent.ships[item.key] ?? null,
         } : {}),
         proposal: state.proposals.find((p) => p.kind === "item" && p.key === item.key) ?? null,
       });
@@ -738,8 +765,9 @@ export class Engine {
         .filter((p) => p.why && state.ignoredStuck[p.key] !== p.why).sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)),
       landings: state.landings.filter((l) => !state.hiddenLandings[l.key]).map(({ updates, ...l }) => ({ ...l, squares: squares(updates) }))
         .filter((l) => !finished(l.squares, now)).sort((a, b) => Date.parse(b.mergedAt) - Date.parse(a.mergedAt)).slice(0, 6),
+      questions: agent.questions, branches: agent.branches,
       away: away && { from: away.from, gone: state.log.filter((e) => e.by === "rule" && e.at >= away.from).length },
-      lastRefresh: state.lastRefresh, error: state.error ?? state.stuckError ?? state.landingsError,
+      lastRefresh: state.lastRefresh, refreshEvery: this.every ? this.gap() : 0, error: state.error ?? state.stuckError ?? state.landingsError,
     };
   }
 

@@ -8,10 +8,11 @@ const FILES = {
   "/": ["index.html", "text/html; charset=utf-8"],
   "/app.mjs": ["app.mjs", "text/javascript; charset=utf-8"],
   "/style.css": ["style.css", "text/css; charset=utf-8"],
+  "/favicon.svg": ["favicon.svg", "image/svg+xml"],
 };
 const MAX_BODY = 20_000;
 
-export async function startServer({ engine, jobs = null, notifier = null, ask = null, quit = null, port = 0 }) {
+export async function startServer({ engine, jobs = null, agent = null, notifier = null, ask = null, quit = null, port = 0 }) {
   const secret = randomBytes(24).toString("base64url");
   let origin = "";
 
@@ -21,6 +22,7 @@ export async function startServer({ engine, jobs = null, notifier = null, ask = 
       // You are looking at the page, so you already see what is new.
       await engine.takeFresh();
       jobs?.prepareAll().catch(() => {});
+      agent?.tick().catch(() => {});
       return result;
     },
     skip: ({ keys, quiet }) => engine.skip((Array.isArray(keys) ? keys : []).map(String), { quiet: quiet === true }),
@@ -34,6 +36,11 @@ export async function startServer({ engine, jobs = null, notifier = null, ask = 
     undo: async ({ ids }) => {
       for (const id of (Array.isArray(ids) ? ids : []).slice(0, 100)) await engine.restore(String(id));
     },
+    ship: ({ key }) => needAgent().ship(String(key)),
+    stopShip: ({ key }) => needAgent().stop(String(key)),
+    answer: ({ key, task, choice, text }) => needAgent().answer(String(key), String(task), String(choice), String(text ?? "").slice(0, 4000)),
+    openBranch: ({ key, title }) => needAgent().open(String(key), String(title ?? "")),
+    hideBranch: ({ key }) => needAgent().hideBranch(String(key)),
     learn: () => needJobs().learn(),
     useFix: ({ key, id }) => needJobs().useFix(String(key), String(id)),
     act: ({ key, action }) => engine.act(String(key), String(action), { by: "you" }),
@@ -65,6 +72,11 @@ export async function startServer({ engine, jobs = null, notifier = null, ask = 
     return jobs;
   }
 
+  function needAgent() {
+    if (!agent) throw new Error("The agent is not available here.");
+    return agent;
+  }
+
   const server = http.createServer(async (request, response) => {
     const reply = (status, type, body) => {
       response.writeHead(status, {
@@ -73,7 +85,7 @@ export async function startServer({ engine, jobs = null, notifier = null, ask = 
         "x-content-type-options": "nosniff",
         "referrer-policy": "no-referrer",
         "content-security-policy":
-          "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'",
+          "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'",
       });
       response.end(body);
     };

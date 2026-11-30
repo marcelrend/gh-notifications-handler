@@ -1,5 +1,6 @@
 // Entry point for the Agents window. Only wiring lives here.
 import { CanvasError, createCanvas, joinSession } from "@github/copilot-sdk/extension";
+import { Agent } from "./agent.mjs";
 import { Engine } from "./engine.mjs";
 import { Jobs } from "./jobs.mjs";
 import { startServer } from "./server.mjs";
@@ -7,13 +8,15 @@ import { CANVAS_ID, dataDir } from "./store.mjs";
 
 const engine = new Engine(dataDir());
 const jobs = new Jobs(engine);
+const agent = new Agent(engine, jobs);
+const REFRESH_SECONDS = 120;
 const panels = new Map(); // instanceId -> Promise<server>
 let timer = null;
 let session;
 
 // Deterministic refresh while a panel is open. The engine limits how often it really runs.
 function keepFresh() {
-  timer ??= setInterval(() => engine.refresh().catch(() => {}), 120_000);
+  timer ??= engine.keepFresh(REFRESH_SECONDS, () => agent.tick().catch(() => {}));
   timer.unref?.();
 }
 
@@ -33,7 +36,7 @@ async function ask({ kind, key, text }) {
 
 function panel(instanceId) {
   if (!panels.has(instanceId)) {
-    const starting = startServer({ engine, jobs, ask });
+    const starting = startServer({ engine, jobs, agent, ask });
     panels.set(instanceId, starting);
     starting.catch(() => panels.delete(instanceId));
   }

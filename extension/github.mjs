@@ -305,6 +305,85 @@ export class GitHub {
     return openRemarks(data.repository.pullRequest, login, this.bots);
   }
 
+  // ---- for the agent: your own PRs only, see agent.mjs -----------------
+
+  async shipState(repo, number) {
+    const [owner, name] = repo.split("/");
+    const login = await this.viewer();
+    const word = "author{login __typename} authorAssociation bodyText";
+    const data = await this.graphql(
+      `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){defaultBranchRef{name} pullRequest(number:$number){
+        title url state isDraft author{login} isCrossRepository headRefName headRefOid baseRefName baseRefOid mergeable reviewDecision
+        reviewThreads(last:60){nodes{id isResolved path start:comments(first:1){nodes{databaseId diffHunk ${word}}} comments(last:30){nodes{id url ${word}}}}}
+        comments(last:50){nodes{id url ${word}}}
+        reviews(last:30){nodes{id state url ${word}}}
+        commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{__typename
+          ...on CheckRun{databaseId name status conclusion checkSuite{app{slug}}}
+          ...on StatusContext{context state}}}}}}}}}}`,
+      { owner, name, number: Number(number) },
+    );
+    const { pullRequest, defaultBranchRef } = data.repository ?? {};
+    if (!pullRequest) throw Object.assign(new Error("This PR was not found."), { status: 404 });
+    return readShip({ ...pullRequest, defaultBranch: defaultBranchRef?.name }, login, this);
+  }
+
+  // Answers a review thread. GitHub wants the id of its first comment, so the id of the thread is not used.
+  async reply(repo, number, commentId, body) {
+    const { data } = await this.rest("POST", `/repos/${this.path(repo)}/pulls/${Number(number)}/comments/${Number(commentId)}/replies`, { body });
+    return data.html_url;
+  }
+
+  async comment(repo, number, body) {
+    const { data } = await this.rest("POST", `/repos/${this.path(repo)}/issues/${Number(number)}/comments`, { body });
+    return data.html_url;
+  }
+
+  async resolve(threadId) {
+    const data = await this.graphql("mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}", { id: threadId });
+    if (!data.resolveReviewThread?.thread?.isResolved) throw new Error("GitHub did not resolve the thread.");
+  }
+
+  // What a failed check says: its notes, and the end of its log when it is a GitHub Actions job.
+  async checkLog(repo, check) {
+    const notes = await this.rest("GET", `/repos/${this.path(repo)}/check-runs/${Number(check.id)}/annotations?per_page=20`).then(
+      ({ data }) => data.map((a) => `${a.path}:${a.start_line} ${a.message}`).join("\n"), () => "");
+    const log = check.actions ? await this.jobLog(repo, check.id).catch(() => "") : "";
+    return `${notes.slice(0, 4000)}\n${log.slice(-8000)}`.trim();
+  }
+
+  // The log is on another address, which must not get the token.
+  async jobLog(repo, id) {
+    const first = await fetch(`${this.api.rest}/repos/${this.path(repo)}/actions/jobs/${Number(id)}/logs`, {
+      redirect: "manual", signal: AbortSignal.timeout(30_000), headers: { authorization: `Bearer ${this.token}`, "user-agent": "github-inbox-triage" },
+    });
+    if (first.ok) return first.text();
+    const target = first.headers.get("location") ?? "";
+    if (!target.startsWith("https://")) return "";
+    const second = await fetch(target, { redirect: "error", signal: AbortSignal.timeout(30_000) });
+    return second.ok ? second.text() : "";
+  }
+
+  async rerun(repo, id) {
+    await this.rest("POST", `/repos/${this.path(repo)}/actions/jobs/${Number(id)}/rerun`);
+  }
+
+  // Where a branch would go, and if it ever had a PR.
+  async branchInfo(repo, branch) {
+    const owner = repo.split("/")[0];
+    const { data: about } = await this.rest("GET", `/repos/${this.path(repo)}`);
+    const { data: prs } = await this.rest("GET", `/repos/${this.path(repo)}/pulls?state=all&per_page=1&head=${encodeURIComponent(`${owner}:${branch}`)}`);
+    return { base: about.default_branch, hasPr: prs.length > 0 };
+  }
+
+  async openPr(repo, { title, body, head, base }) {
+    const { data } = await this.rest("POST", `/repos/${this.path(repo)}/pulls`, { title, body, head, base });
+    return data.number;
+  }
+
+  path(repo) {
+    return repo.split("/").map(encodeURIComponent).join("/");
+  }
+
   // Which files of a PR differ from what you reviewed. Compares the files themselves, so it also works after a force push.
   // Null: that commit is gone.
   async changedFiles(repo, number, from) {
@@ -437,6 +516,53 @@ export function openRemarks(pr, login, bots = []) {
   return out;
 }
 
+const TRUSTED = ["OWNER", "MEMBER", "COLLABORATOR"];
+const FAILED = ["FAILURE", "TIMED_OUT", "CANCELLED", "STARTUP_FAILURE"];
+
+// One PR as the agent sees it. Every comment is by you, by the AI reviewer you configured, by a person, or by another bot (ignored).
+export function readShip(pr, login, { aiReviewer = "", bots = [] } = {}) {
+  const by = (c) => (c.author?.login === login ? "me" : sameLogin(c.author?.login, aiReviewer) ? "ai" : isAnyBot(c.author, bots) ? "bot" : "person");
+  const word = (c) => ({ id: c.id, by: by(c), who: c.author?.login ?? null, text: String(c.bodyText ?? ""), trusted: TRUSTED.includes(c.authorAssociation), url: c.url });
+  const talks = [];
+  const open = {};
+  for (const thread of pr.reviewThreads?.nodes ?? []) {
+    const start = thread?.start?.nodes?.[0];
+    const words = (thread?.comments?.nodes ?? []).filter(Boolean).map(word);
+    const last = words.at(-1);
+    if (!start || !last || thread.isResolved) continue;
+    const all = [word(start), ...words];
+    const people = all.filter((w) => w.by === "person");
+    open[thread.id] = people.length || all[0].by !== "ai" ? "person" : "ai";
+    if (last.by === "me" || last.by === "bot") continue;
+    talks.push({
+      id: thread.id, type: "thread", kind: open[thread.id], stamp: last.id, who: (people.at(-1) ?? last).who, url: last.url, path: thread.path, hunk: start.diffHunk,
+      commentId: start.databaseId, trusted: people.every((w) => w.trusted), question: people.at(-1)?.text.includes("?") ?? false,
+      text: words.map((w) => `${w.who}: ${w.text}`).join("\n"),
+    });
+  }
+  const loose = (c, stamp) => ({ id: c.id, type: "comment", kind: "person", stamp, who: c.who, url: c.url, path: null, hunk: null, trusted: c.trusted, question: c.text.includes("?"), text: `${c.who}: ${c.text}` });
+  const comments = (pr.comments?.nodes ?? []).filter(Boolean).map(word);
+  // Only what someone thinks now: an approval replaces their earlier request.
+  const opinions = new Map((pr.reviews?.nodes ?? []).filter((n) => ["CHANGES_REQUESTED", "APPROVED", "DISMISSED"].includes(n?.state)).map((n) => [n.author?.login, n]));
+  for (const n of opinions.values()) {
+    const r = word(n);
+    if (n.state === "CHANGES_REQUESTED" && r.text && r.by === "person") talks.push(loose(r, r.id));
+  }
+  const checks = (pr.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ?? []).filter(Boolean).map((c) => {
+    if (c.__typename === "StatusContext") return { id: null, name: c.context, actions: false, state: ["FAILURE", "ERROR"].includes(c.state) ? "failed" : c.state === "SUCCESS" ? "passed" : "pending" };
+    const state = c.status !== "COMPLETED" ? "pending" : FAILED.includes(c.conclusion) ? "failed" : "passed";
+    return { id: c.databaseId, name: c.name, actions: c.checkSuite?.app?.slug === "github-actions", state };
+  });
+  return {
+    title: pr.title, url: pr.url, state: pr.state, draft: Boolean(pr.isDraft), mine: pr.author?.login === login, fork: Boolean(pr.isCrossRepository),
+    branch: pr.headRefName, head: pr.headRefOid, base: pr.baseRefName, baseHead: pr.baseRefOid, defaultBranch: pr.defaultBranch ?? null,
+    mergeable: pr.mergeable, reviewDecision: pr.reviewDecision ?? null, checks, talks,
+    open, // unresolved threads: "ai" when only the AI reviewer and you spoke
+    // Conversation comments have no threads: agent.mjs decides which are still open.
+    comments: comments.map((c) => ({ ...loose(c, c.id), by: c.by })),
+  };
+}
+
 const CI = { SUCCESS: "passed", FAILURE: "failed", ERROR: "failed", PENDING: "pending", EXPECTED: "pending" };
 // A bot is "name" in one API and "name[bot]" in the other.
 const plainLogin = (login) => String(login ?? "").trim().toLowerCase().replace(/^@/, "").replace(/\[bot\]$/, "");
@@ -532,6 +658,7 @@ export function detail(node, ref, login, { aiReviewer = "", bots = [] } = {}) {
     mergeable: node.mergeable ?? null,
     ci: CI[checks] ?? null,
     head: node.headRefOid ?? null,
+    branch: node.headRefName ?? null,
     mergedBy: node.mergedBy?.login ?? null,
     approvedBy: others.findLast((r) => r.state === "APPROVED")?.author.login ?? null,
     reviewedBy: others.at(-1)?.author.login ?? null,

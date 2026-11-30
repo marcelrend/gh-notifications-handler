@@ -21,6 +21,21 @@ export class FakeGitHub {
     this.nodes = new Map();
     this.threads = new Map();
     this.mineList = [];
+    this.heads = {};
+    this.opened = [];
+    const talk = (id, kind, who, text, over = {}) => ({
+      id, type: "thread", kind, stamp: `${id}-1`, who, url: "https://github.example.com/acme/api/pull/88", path: "src/search/limits.ts", hunk: "+  limiter.take(GLOBAL_KEY)", commentId: 1,
+      trusted: true, question: text.includes("?"), text: `${who}: ${text}`, ...over,
+    });
+    // What the agent sees on the one PR that is worth shipping.
+    this.talks = {
+      "acme/api#88": [
+        talk("ai-1", "ai", "checker[bot]", "Possible null here."), talk("ai-2", "ai", "checker[bot]", "This limit is never released."),
+        talk("tenant", "person", "alex", "The limit should be per tenant."), talk("enough", "person", "alex", "Is 100 per minute enough for the big ones?"),
+        talk("old-limit", "person", "kim", "What about the old limit, keep it too?"),
+      ],
+    };
+    this.threadsOpen = { "acme/api#88": { "ai-1": "ai", "ai-2": "ai", tenant: "person", enough: "person", "old-limit": "person" } };
     this.updates = [
       ["Update dependency left-pad to v2", 30, { ci: "failed" }], ["Update node to v24", 200, { ci: "failed" }], ["Update eslint to v10", 400, { mergeable: "CONFLICTING" }],
       ["Update postgres to v18", 150, { reviewDecision: "REVIEW_REQUIRED" }], ["Update tiny-lib to v1.2", 2, {}],
@@ -194,9 +209,82 @@ export class FakeGitHub {
     ];
   }
 
+  // ---- for the agent ---------------------------------------------------
+
+  async shipState(repo, number) {
+    const key = `${repo}#${number}`;
+    const node = this.nodes.get(key);
+    if (!node) throw new Error("Not found");
+    const ci = node.commits.nodes[0].commit.statusCheckRollup?.state;
+    return structuredClone({
+      title: node.title, url: node.url, state: node.state, draft: node.isDraft, mine: node.author.login === "you", fork: false, branch: `work-${number}`, head: this.heads[key] ?? "b".repeat(40),
+      base: "main", baseHead: "a".repeat(40), defaultBranch: "main", mergeable: node.mergeable, reviewDecision: node.reviewDecision,
+      checks: ci ? [{ id: 7, name: "unit tests", actions: true, state: ci === "FAILURE" ? "failed" : ci === "PENDING" ? "pending" : "passed" }] : [],
+      talks: this.talks[key] ?? [], open: this.threadsOpen[key] ?? {}, comments: [],
+    });
+  }
+
+  async reply(repo, number, commentId, body, threadId) {
+    this.calls.push(["reply", `${repo}#${number}`, threadId, body]);
+    const key = `${repo}#${number}`;
+    this.talks[key] = (this.talks[key] ?? []).filter((t) => t.id !== threadId);
+    return `https://github.example.com/${repo}/pull/${number}#r${this.calls.length}`;
+  }
+
+  async comment(repo, number, body) {
+    this.calls.push(["comment", `${repo}#${number}`, body]);
+    return `https://github.example.com/${repo}/pull/${number}#c${this.calls.length}`;
+  }
+
+  async resolve(id) {
+    this.calls.push(["resolve", id]);
+    for (const open of Object.values(this.threadsOpen)) delete open[id];
+    const left = this.nodes.get("acme/api#88").reviewThreads.nodes.find((t) => !t.isResolved && t.comments.nodes[0].author.login === "checker[bot]");
+    if (left) left.isResolved = true;
+  }
+
+  async checkLog() { return "limits.test.ts: expected 100 but got 60"; }
+  async rerun() {}
+  async branchInfo(repo, branch) { return { base: "main", hasPr: this.opened.includes(`${repo}@${branch}`) }; }
+
+  async openPr(repo, { title, head }) {
+    this.opened.push(`${repo}@${head}`);
+    const now = new Date().toISOString();
+    this.nodes.set(`${repo}#420`, {
+      ...structuredClone(this.nodes.get("acme/api#91")), number: 420, title, url: `https://github.example.com/${repo}/pull/420`, createdAt: now, updatedAt: now, reviewDecision: "REVIEW_REQUIRED",
+      files: [{ file: "src/round.ts", status: "modified", added: 1, removed: 0, patch: "@@ -1 +1 @@\n+return Math.round(v)" }],
+    });
+    this.mineList.push({ repo, number: 420 });
+    return 420;
+  }
+
   async pr(repo, number) {
     const node = this.nodes.get(`${repo}#${number}`);
     if (!node) throw new Error("Not found");
     return { title: node.title, author: node.author.login, description: node.body ?? "", changedFiles: node.files?.length ?? 0, files: node.files ?? [] };
+  }
+}
+
+// Pretend clones: nothing on disk is touched.
+export class FakeRepos {
+  constructor(gh) { this.gh = gh; }
+  async fresh() { return { dir: null, copy: "pretend copy" }; }
+  async apply() { return { copy: "pretend copy" }; }
+  async commit() { return "c".repeat(40); }
+  async mark() { return "mark"; }
+  async undo() {}
+  async mergeBase() { return []; }
+  async settle() {}
+  async branches() { return [{ repo: "acme/billing", branch: "round-invoices", sha: "d".repeat(40), at: new Date().toISOString() }]; }
+  async subjects() { return ["Round invoices to whole cents", "Add a test for half cents"]; }
+  async template() { return ""; }
+  async pushBranch() {}
+
+  // After a push the pretend checks pass.
+  async push(repo, number) {
+    const key = `${repo}#${number}`;
+    this.gh.calls.push(["push", key]);
+    this.gh.heads[key] = Math.random().toString(16).slice(2, 10).repeat(5);
+    this.gh.nodes.get(key).commits.nodes[0].commit.statusCheckRollup = { state: "SUCCESS" };
   }
 }

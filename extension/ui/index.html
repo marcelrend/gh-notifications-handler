@@ -5,16 +5,17 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="inbox-secret" content="__SECRET__">
 <title>Inbox</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
 <header>
-  <nav id="nav" aria-label="Views"></nav>
+  <div id="nav" role="tablist" aria-label="Views"></div>
   <div id="work" role="status" aria-live="polite"></div>
-  <button id="refresh" class="icon-button" aria-label="Refresh" title="Refresh"></button>
+  <button id="refresh" class="refresh" aria-label="Refresh" title="Refresh"></button>
 </header>
 <p id="error" role="alert" hidden></p>
-<main id="main"></main>
+<main><div id="main" role="tabpanel"></div></main>
 <dialog id="sheet"></dialog>
 <div id="toast" role="status" aria-live="polite" hidden></div>
 <script type="module" src="/app.mjs"></script>

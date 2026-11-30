@@ -123,7 +123,8 @@ export class Jobs {
       const id = `prepare ${batch.map((i) => i.key).join()}`;
       if (this.failed.get(id)?.stamp !== stamp) this.run(id, { kind: "prepare", stamp }, () => this.prepare(ctx, batch));
     }
-    for (const item of snap.mine.filter((i) => i.lane === "act" && i.feedback && !i.remarks).slice(0, MAX_REMARK_JOBS)) {
+    // The agent handles the remarks of a PR you put on Ship.
+    for (const item of snap.mine.filter((i) => i.lane === "act" && i.feedback && !i.remarks && !i.ship?.on).slice(0, MAX_REMARK_JOBS)) {
       const id = `remarks ${item.key}`;
       if (this.failed.get(id)?.stamp !== item.updatedAt) this.run(id, { kind: "remarks", key: item.key, stamp: item.updatedAt }, () => this.remarks(ctx, item));
     }

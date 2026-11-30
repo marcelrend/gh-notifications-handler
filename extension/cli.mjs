@@ -5,6 +5,7 @@ import { spawn } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { Agent } from "./agent.mjs";
 import { Engine } from "./engine.mjs";
 import { Jobs } from "./jobs.mjs";
 import { Notifier } from "./notify.mjs";
@@ -13,7 +14,7 @@ import { dataDir } from "./store.mjs";
 
 const PORT = Number(process.env.GH_INBOX_PORT ?? 4174);
 const URL_HERE = `http://127.0.0.1:${PORT}/`;
-const REFRESH_MS = 60_000;
+const REFRESH_SECONDS = 60;
 export const REASONS = {
   finished: "It is finished and needs nothing from you",
   automated: "It is an automated message",
@@ -50,15 +51,15 @@ async function serve(engine) {
   }, 50);
   const jobs = new Jobs(engine);
   const notifier = new Notifier({ url: URL_HERE });
-  server = await startServer({ engine, jobs, notifier, port: PORT, quit });
-  const refresh = async () => {
-    const result = await engine.refresh().catch(() => null);
-    if (!result || result.skipped) return;
+  const agent = new Agent(engine, jobs, { notifier });
+  server = await startServer({ engine, jobs, agent, notifier, port: PORT, quit });
+  const after = async () => {
     await notifier.announce(await engine.takeFresh().catch(() => []));
     jobs.prepareAll().catch(() => {});
+    agent.tick().catch(() => {});
   };
-  refresh();
-  setInterval(refresh, REFRESH_MS);
+  engine.keepFresh(REFRESH_SECONDS, after);
+  engine.refresh().then((result) => result?.skipped || after()).catch(() => {});
   console.log(`The inbox is at ${server.url}`);
 }
 

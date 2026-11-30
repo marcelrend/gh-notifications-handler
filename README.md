@@ -6,7 +6,7 @@ A calm, visual page for GitHub Enterprise notifications, across all your repos. 
 - **Your delivery**: your own PRs as a line of stops. Checks, AI review (if you use one), review, merge. One phrase says where it is.
 - **Where it landed**: your merged PRs, with a square per repo that gets them.
 - **Stuck updates**: open PRs of your update bot that do not get in by themselves.
-- **The rest**: piles. Click ✕ on what you do not care about, then let AI learn from it.
+- **No action needed**: nobody waits for you here. Each pile says why, and Clear can always be brought back.
 
 No dependencies besides Node 18 or newer. It starts with pretend data.
 
@@ -46,7 +46,36 @@ AI never waits for you to ask. After each refresh the server asks it for data in
 | Things you clicked away | Rules, when you click Learn. You choose Always, Pile up or ✕ |
 
 **Use fix** puts the change in a separate git worktree. Nothing is committed or pushed. **Copy and open** copies the reply and opens
-GitHub. Nothing is ever posted for you.
+GitHub. Only Ship sends something to GitHub.
+
+## Ship
+
+Click **Ship** on a row of Your delivery. The agent opens the PR if there is none, reviews it once, and then handles failed checks,
+conflicts and comments until it is merged. **You merge.** It needs an AI program and a clone of the repo.
+
+- **Questions** are tiles in Waiting for you, with two or three answers, or your own words. The agent goes on with the rest meanwhile.
+- **Stop** stops it right away. What was pushed stays.
+
+Two dials in Settings say how far it goes alone, one for AI comments, checks and conflicts, one for people's comments. One step further, it asks.
+
+| | Step | AI (starts at 3) | People (starts at 1) |
+|---|---|---|---|
+| 1 | Explain what it means | ✓ | ✓ |
+| 2 | Fix it in a separate copy | ✓ | ✓ |
+| 3 | Push and reply | ✓ | ✓ |
+| 4 | Resolve the thread | ✓ | never |
+| 5 | Decide when in doubt | ✓ | never |
+
+At every level:
+
+- It never merges, never force pushes, and only works on your own open PRs.
+- A question or doubt by a person, or a comment by someone outside the repo, always comes to you.
+- Changes to dot files (so also `.github`), scripts, `package.json`, Makefile, Dockerfile and CODEOWNERS always ask.
+- After two failed tries it asks, and after ten pushes in a day too. A PR that changed meanwhile is looked at again first.
+- It only changes existing files. Pull before you go on in your own clone.
+- A reply you did not read first says "Written by an AI agent". It mentions nobody and closes no issues.
+- Git hooks do not run for its commits, your checks on GitHub do. When it opens a PR it pushes your commits, so there your hooks run.
+- On a fork, or without a clone, it only replies.
 
 ## Not interested in
 
@@ -83,8 +112,8 @@ With the logins in Settings, with or without `[bot]`:
 
 ## Desktop notifications
 
-On Linux, when someone starts waiting for you: a review request, a mention, or a reply to your comment. Your own PRs and the rest
-stay silent. The first load is silent, and more than three at once become one.
+On Linux, when someone starts waiting for you: a review request, a mention, or a reply to your comment. Also for a question by the
+agent. Everything else stays silent. The first load is silent, and more than three at once become one.
 
 - It needs `notify-send` (RHEL: `sudo dnf install libnotify`). Settings has a test button.
 - Start the server from your desktop session, so it can reach the desktop.
@@ -100,11 +129,12 @@ stay silent. The first load is silent, and more than three at once become one.
 - A rule keeps an item when a person commented. Before clearing, it checks that nothing new came in. If loading partly fails,
   nothing is cleared automatically.
 - Done on a personal review request keeps it, faded, because that person still waits.
-- Everything cleared is under Cleared and can be brought back. GitHub cannot undo Done, so it returns to this page only.
-- AI gets no tools, or only reading tools inside its own copy of the repo. It never gets your GitHub token.
+- Everything cleared is under Cleared, with Bring back. GitHub cannot undo Done, so it returns to this page only.
+- AI gets no tools, or only reading tools inside its own copy of the repo. It never gets your GitHub token. It answers with data, and
+  code decides with your dials what happens, so a comment cannot talk it into more.
 - The server listens on 127.0.0.1 only.
 
-The AI program gets PR descriptions, diffs, comments and, for remarks, your repo. Check that your company allows that.
+The AI program gets PR descriptions, diffs, comments and, for remarks and Ship, your repo and the logs of failed checks. Check that your company allows that.
 
 ## Known limits
 

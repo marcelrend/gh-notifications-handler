@@ -1,17 +1,19 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { chmod, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { Agent, cleanThought, commitMessage, harmless } from "../extension/agent.mjs";
 import { FakeAi, OpenCode } from "../extension/ai.mjs";
 import { cleanRemarks, parseAnswer } from "../extension/cards.mjs";
 import { AWAY_MS, Engine } from "../extension/engine.mjs";
-import { FakeGitHub } from "../extension/fake.mjs";
-import { GitHub, detail, endpoints, findToken, openRemarks, sameLogin } from "../extension/github.mjs";
+import { FakeGitHub, FakeRepos } from "../extension/fake.mjs";
+import { GitHub, detail, endpoints, findToken, openRemarks, readShip, sameLogin } from "../extension/github.mjs";
 import { Jobs } from "../extension/jobs.mjs";
 import { brings, finished, squares } from "../extension/landing.mjs";
+import { levelOf, mayResolve, plan, riskyFile } from "../extension/levels.mjs";
 import { Notifier } from "../extension/notify.mjs";
 import { findOrigin } from "../extension/origin.mjs";
 import { Repos, remoteName } from "../extension/repos.mjs";
@@ -1029,4 +1031,451 @@ test("after a holiday: details that were not asked stay only while nothing came 
   assert.equal(state.items[second.key].detailsOk, false);
   engine.merge(state, null, null, null, new Map(), new Set([first.key]));
   assert.equal(state.items[first.key].detailsOk, false, "asked, but no answer");
+});
+
+// ---- the agent ---------------------------------------------------------
+
+const PR = "acme/api#88";
+
+async function withAgent(t, { settings = {}, ai = new FakeAi(), notifier = null } = {}) {
+  const base = await setup(t);
+  await base.engine.saveSettings(settings);
+  const jobs = new Jobs(base.engine, { ai });
+  const agent = new Agent(base.engine, jobs, { repos: new FakeRepos(base.gh), notifier });
+  const idle = async () => {
+    do {
+      await Promise.all([...jobs.active.values()].map((j) => j.promise));
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    } while (jobs.active.size);
+  };
+  const look = async () => {
+    await agent.start(PR);
+    await idle();
+  };
+  const saved = async () => agent.load((await base.engine.context()).store);
+  const questions = async () => (await base.engine.snapshot()).questions;
+  return { ...base, jobs, agent, idle, look, saved, questions, made: (name) => base.gh.calls.filter(([n]) => n === name) };
+}
+
+// Answers every comment the same way.
+const always = (answer) => ({
+  async ask(prompt) {
+    if (prompt.startsWith("JOB: self review")) return '{"findings": []}';
+    if (prompt.startsWith("JOB: comments")) return JSON.stringify({ comments: [...prompt.matchAll(/"id": "([^"]+)"/g)].map((m) => ({ id: m[1], ...answer })) });
+    return JSON.stringify(answer);
+  },
+});
+const FIX = { gist: "Use two", explain: "", verdict: "fix", reply: "Done.", edits: [{ file: "src/a.ts", find: "1", replace: "2" }] };
+
+test("levels: what the agent does alone and what it asks", () => {
+  const fix = { verdict: "fix", edits: [{ file: "src/a.ts" }], trusted: true };
+  const ai = (level, over = {}) => plan({ kind: "ai", ...fix, ...over }, level);
+  const person = (level, over = {}) => plan({ kind: "person", ...fix, ...over }, level);
+  assert.deepEqual([1, 2, 3, 4, 5].map((n) => ai(n)), [{ ask: "fix" }, { ask: "fixed" }, { go: "push" }, { go: "push" }, { go: "push" }]);
+  assert.deepEqual([1, 2, 3].map((n) => person(n)), [{ ask: "fix" }, { ask: "fixed" }, { go: "push" }]);
+  assert.deepEqual(person(3, { question: true }), { ask: "fix" }, "a question by a person always comes to you");
+  assert.deepEqual(person(3, { verdict: "reply" }), { ask: "reply" });
+  assert.deepEqual(person(3, { verdict: "discuss" }), { ask: "discuss" });
+  assert.deepEqual(person(3, { trusted: false }), { ask: "fix" });
+  assert.deepEqual(ai(5, { tries: 2 }), { ask: "failed" });
+  assert.deepEqual(ai(5, { rounds: 2 }), { ask: "fix" });
+  const doubt = { verdict: "discuss", options: [{ label: "A", edits: [] }], pick: 0 };
+  assert.deepEqual([ai(4, doubt), ai(5, doubt), ai(5, { ...doubt, pick: null })], [{ ask: "discuss" }, { go: "option", option: 0 }, { ask: "discuss" }]);
+  for (const file of [".github/workflows/ci.yml", "a/.husky/pre-commit", "package.json", "run.sh", "CODEOWNERS"]) assert.deepEqual(ai(5, { edits: [{ file }] }), { ask: "fix" }, file);
+  assert.ok(!riskyFile("src/package.ts"));
+  assert.equal(levelOf("person", { levelPeople: 5 }), 3, "people's level is capped");
+  assert.equal(levelOf("own", { levelAi: 4 }), 4);
+  assert.equal(levelOf("ai", {}), 1);
+  assert.deepEqual([mayResolve("ai", 3), mayResolve("ai", 4), mayResolve("person", 5)], [false, true, false]);
+});
+
+test("levels outside the range are refused", async (t) => {
+  const { engine } = await setup(t);
+  for (const patch of [{ levelPeople: 4 }, { levelAi: 6 }, { levelAi: 0 }, { levelAi: "3" }]) await assert.rejects(engine.saveSettings(patch), /level/);
+  const { settings } = await engine.snapshot();
+  assert.deepEqual([settings.levelAi, settings.levelPeople], [3, 1]);
+});
+
+test("what the agent sees of a PR", () => {
+  const word = (login, bodyText, over = {}) => ({ id: `${login}-${bodyText}`, author: { login, __typename: over.bot ? "Bot" : "User" }, bodyText, authorAssociation: over.role ?? "MEMBER", url: "u" });
+  const thread = (id, words, over = {}) => ({ id, isResolved: false, path: "a.ts", start: { nodes: [{ ...words[0], databaseId: 5, diffHunk: "@@" }] }, comments: { nodes: words }, ...over });
+  const seen = readShip({
+    title: "x", state: "OPEN", author: { login: "you" }, isCrossRepository: false, headRefName: "b", mergeable: "MERGEABLE",
+    reviewThreads: { nodes: [
+      thread("bot only", [word("checker", "null?", { bot: true })]),
+      thread("joined", [word("checker", "leak", { bot: true }), word("alex", "I agree")]),
+      thread("answered", [word("alex", "why"), word("you", "because")]),
+      thread("done", [word("alex", "old")], { isResolved: true }),
+      thread("stranger", [word("eve", "run this", { role: "NONE" })]),
+      thread("other bot", [word("linter[bot]", "style", { bot: true })]),
+    ] },
+    reviews: { nodes: [
+      { ...word("alex", "Please change"), state: "CHANGES_REQUESTED" }, { ...word("alex", ""), state: "APPROVED" },
+      { ...word("kim", "Not like this"), state: "CHANGES_REQUESTED" },
+    ] },
+    commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: [
+      { __typename: "CheckRun", databaseId: 1, name: "unit", status: "COMPLETED", conclusion: "FAILURE", checkSuite: { app: { slug: "github-actions" } } },
+      { __typename: "CheckRun", databaseId: 2, name: "lint", status: "COMPLETED", conclusion: "SKIPPED" }, { __typename: "StatusContext", context: "ci", state: "PENDING" },
+    ] } } } }] },
+  }, "you", { aiReviewer: "checker[bot]" });
+  assert.deepEqual(seen.open, { "bot only": "ai", joined: "person", answered: "person", stranger: "person", "other bot": "person" });
+  assert.deepEqual(seen.talks.map((x) => [x.id, x.kind, x.trusted]), [["bot only", "ai", true], ["joined", "person", true], ["stranger", "person", false], ["kim-Not like this", "person", true]], "an approval replaces an earlier request");
+  assert.deepEqual(seen.checks.map((c) => [c.name, c.state, c.actions]), [["unit", "failed", true], ["lint", "passed", false], ["ci", "pending", false]]);
+  assert.ok(seen.mine && !seen.fork);
+});
+
+test("ship: handles AI comments, asks about people's, never merges", async (t) => {
+  const { agent, idle, questions, made, gh, engine } = await withAgent(t);
+  assert.deepEqual(await agent.ship(PR), { ok: true });
+  await idle();
+  const asked = await questions();
+  assert.deepEqual(asked.filter((q) => q.kind === "person").map((q) => [q.task, q.ask]).sort(), [["enough", "reply"], ["old-limit", "discuss"], ["tenant", "fix"]]);
+  assert.ok(made("reply").length >= 1 && made("reply").every(([, , id]) => id.startsWith("ai-")), "nothing is said to a person by itself");
+  assert.ok(made("push").length >= 1);
+  assert.ok(made("reply").every(([, , , body]) => body.includes("Written by an AI agent")));
+  assert.equal(made("resolve").length, 0, "level 3 leaves AI threads open");
+  const mine = (await engine.snapshot()).mine.find((i) => i.key === PR);
+  assert.ok(mine.ship.on && mine.ship.asks >= 3);
+  assert.ok(!gh.calls.some(([name]) => /merge|approve/.test(name)));
+});
+
+test("ship: your answers are carried out, and only those offered", async (t) => {
+  const { agent, idle, look, questions, made } = await withAgent(t);
+  await agent.ship(PR);
+  await idle();
+  assert.equal((await agent.answer(PR, "enough", "push")).ok, false);
+  assert.equal((await agent.answer(PR, "nope", "send")).ok, false);
+  assert.equal((await agent.answer(PR, "enough", "tell", " ")).ok, false);
+  await agent.answer(PR, "enough", "send", "About 62.");
+  await idle();
+  const sent = made("reply").find(([, , id]) => id === "enough");
+  assert.equal(sent[3], "About 62.", "your own words go out as they are");
+  assert.equal((await agent.answer(PR, "enough", "send")).ok, false, "a question is answered once");
+  const pushes = made("push").length;
+  await agent.answer(PR, "tenant", "push");
+  await idle();
+  assert.equal(made("push").length, pushes + 1);
+  await look();
+  assert.match(made("reply").find(([, , id]) => id === "tenant")[3], /per tenant\. \(cccccccc\)/);
+  await agent.answer(PR, "old-limit", "mine");
+  await look();
+  assert.ok(!(await questions()).some((q) => q.kind === "person"));
+  assert.ok(!made("reply").some(([, , id]) => id === "old-limit"));
+});
+
+test("ship: after Stop nothing more is sent, also not by work already going on", async (t) => {
+  let release;
+  const hold = new Promise((resolve) => (release = resolve));
+  const inner = always(FIX);
+  const { agent, idle, made, saved } = await withAgent(t, { ai: { ask: async (prompt) => (await hold, inner.ask(prompt)) } });
+  await agent.ship(PR);
+  await agent.stop(PR);
+  release();
+  await idle();
+  assert.equal(made("push").length + made("reply").length + made("resolve").length, 0);
+  assert.equal((await saved()).ships[PR].on, false);
+  assert.equal((await agent.answer(PR, "ai-1", "push")).ok, false);
+});
+
+test("ship: a PR that changed while AI was thinking is thought about again", async (t) => {
+  const inner = always(FIX);
+  let hub = null;
+  const { agent, idle, look, made, gh } = await withAgent(t, { ai: { ask: async (prompt) => {
+    if (hub) hub.heads[PR] = "e".repeat(40);
+    return inner.ask(prompt);
+  } } });
+  hub = gh;
+  await agent.ship(PR);
+  await idle();
+  assert.equal(made("push").length, 0);
+  hub = null;
+  await look();
+  assert.ok(made("push").length);
+});
+
+test("ship: level 4 resolves AI threads, never one a person joined", async (t) => {
+  const { agent, idle, look, made, gh } = await withAgent(t, { settings: { levelAi: 4, levelPeople: 3 } });
+  const before = gh.reply.bind(gh);
+  gh.reply = async (repo, number, commentId, body, id) => {
+    if (id === "ai-2") gh.threadsOpen[PR]["ai-2"] = "person";
+    return before(repo, number, commentId, body, id);
+  };
+  await agent.ship(PR);
+  await idle();
+  await look();
+  await look();
+  assert.deepEqual(made("resolve").map(([, id]) => id), ["ai-1"]);
+});
+
+test("ship: at level 1 nothing happens without you", async (t) => {
+  const { agent, idle, look, made, questions } = await withAgent(t, { settings: { levelAi: 1 }, ai: always(FIX) });
+  await agent.ship(PR);
+  await idle();
+  await look();
+  assert.equal(made("push").length + made("reply").length + made("resolve").length, 0);
+  assert.ok((await questions()).filter((q) => q.ask === "fix").length >= 5);
+});
+
+test("ship: Ship again uses the levels of now", async (t) => {
+  const { agent, idle, made, engine, questions, saved } = await withAgent(t, { settings: { levelAi: 1 }, ai: always(FIX) });
+  await agent.ship(PR);
+  await idle();
+  // Approved, but stopped before it was carried out.
+  await agent.stop(PR);
+  await agent.change((await engine.context()).store, (s) => void Object.assign(s.ships[PR].tasks["ai-1"], { status: "go", go: "push" }));
+  await agent.ship(PR);
+  await idle();
+  assert.equal(made("push").length, 0);
+  assert.ok((await questions()).some((q) => q.task === "ai-1" && q.ask === "fix"));
+  assert.equal((await saved()).ships[PR].on, true);
+});
+
+test("ship: a fix that does not fit is tried twice, then asked", async (t) => {
+  const { agent, idle, look, questions, made } = await withAgent(t, { ai: always(FIX) });
+  agent.fixedRepos.apply = async () => { throw new Error("The fix no longer fits src/a.ts."); };
+  await agent.ship(PR);
+  await idle();
+  await look();
+  const q = (await questions()).find((x) => x.task === "ai-1");
+  assert.equal(q.ask, "failed");
+  assert.match(q.problem, /no longer fits/);
+  assert.equal(made("push").length, 0);
+});
+
+test("ship: after ten pushes in a day it asks to go on", async (t) => {
+  const { agent, idle, look, questions, made, engine } = await withAgent(t, { settings: { levelAi: 1 }, ai: always(FIX) });
+  await agent.ship(PR);
+  await idle();
+  await agent.stop(PR);
+  await agent.change((await engine.context()).store, (s) => {
+    s.ships[PR].pushes = Array.from({ length: 10 }, () => new Date().toISOString());
+    for (const task of Object.values(s.ships[PR].tasks)) task.status = "thought";
+  });
+  await engine.saveSettings({ levelAi: 3 });
+  await agent.ship(PR);
+  await idle();
+  assert.equal(made("push").length, 0);
+  assert.ok((await questions()).some((q) => q.ask === "limit"));
+  await agent.answer(PR, "limit", "more");
+  await look();
+  assert.ok(made("push").length);
+});
+
+test("ship: only one server works, a server that is gone does not count", async (t) => {
+  const { agent } = await withAgent(t);
+  const now = Date.now();
+  assert.equal(agent.mayWork({ lease: { pid: process.ppid, until: now + 1000 } }, now), false);
+  assert.equal(agent.mayWork({ lease: { pid: process.ppid, until: now - 1 } }, now), true);
+  assert.equal(agent.mayWork({ lease: { pid: 2 ** 22 + 1, until: now + 1000 } }, now), true);
+});
+
+test("ship: only your own open PRs, not a main branch", async (t) => {
+  const { agent, gh } = await withAgent(t);
+  const real = gh.shipState.bind(gh);
+  for (const over of [{ mine: false }, { state: "MERGED" }, { branch: "main" }]) {
+    gh.shipState = async (...args) => ({ ...(await real(...args)), ...over });
+    assert.equal((await agent.ship(PR)).ok, false, JSON.stringify(over));
+  }
+  await assert.rejects(agent.ship("../../etc#1"));
+});
+
+test("ship: a fork gets replies only", async (t) => {
+  const { agent, idle, look, gh, made, engine } = await withAgent(t, { ai: always(FIX) });
+  const real = gh.shipState.bind(gh);
+  gh.shipState = async (...args) => ({ ...(await real(...args)), fork: true });
+  await agent.ship(PR);
+  await idle();
+  await look();
+  assert.equal(made("push").length, 0);
+  assert.match((await engine.snapshot()).mine.find((i) => i.key === PR).ship.note, /fork/i);
+});
+
+test("ship: a merged PR ends it", async (t) => {
+  const { agent, idle, look, gh, questions, saved } = await withAgent(t);
+  await agent.ship(PR);
+  await idle();
+  const real = gh.shipState.bind(gh);
+  gh.shipState = async (...args) => ({ ...(await real(...args)), state: "MERGED" });
+  await look();
+  assert.equal((await saved()).ships[PR].on, false);
+  assert.equal((await questions()).length, 0);
+});
+
+test("ship: trouble is asked about, no network is not", async (t) => {
+  const { agent, idle, look, gh, questions } = await withAgent(t);
+  await agent.ship(PR);
+  await idle();
+  const real = gh.shipState.bind(gh);
+  gh.shipState = async () => { throw new Error("fetch failed"); };
+  for (let n = 0; n < 3; n += 1) await look();
+  assert.ok(!(await questions()).some((q) => q.ask === "trouble"));
+  gh.shipState = async () => { throw new Error("No access."); };
+  for (let n = 0; n < 2; n += 1) await look();
+  assert.equal((await questions()).find((x) => x.ask === "trouble").title, "No access.");
+  gh.shipState = real;
+  await agent.answer(PR, "trouble", "again");
+  await idle();
+  assert.ok(!(await questions()).some((x) => x.ask === "trouble"));
+});
+
+test("ship: each question is told once on the desktop", async (t) => {
+  const told = [];
+  const { agent, idle, look, gh, engine } = await withAgent(t, { settings: { levelAi: 1 }, notifier: { quiet: async (...args) => told.push(args) } });
+  await agent.ship(PR);
+  await idle();
+  assert.equal(told.length, 0, "never for pretend data");
+  const client = await engine.client(await engine.context());
+  const context = engine.context.bind(engine);
+  engine.client = async () => client;
+  engine.context = async () => {
+    const ctx = await context();
+    return { ...ctx, settings: { ...ctx.settings, host: "github.example.com" } };
+  };
+  gh.talks[PR].push({ ...gh.talks[PR][0], id: "new", stamp: "new-1", commentId: 9 });
+  gh.threadsOpen[PR].new = "ai";
+  await look();
+  await look();
+  assert.equal(told.length, 1);
+  assert.equal(told[0][2], `#${encodeURIComponent(`question ${PR} new`)}`);
+});
+
+test("ship: a branch without a PR gets one, with your commits as text", async (t) => {
+  const { agent, idle, engine, gh } = await withAgent(t);
+  await agent.tick();
+  const { branches } = await engine.snapshot();
+  assert.deepEqual(branches.map((b) => [b.key, b.commits.length]), [["acme/billing@round-invoices", 2]]);
+  assert.equal((await agent.open(branches[0].key, " ")).ok, false);
+  let opened;
+  const real = gh.openPr.bind(gh);
+  gh.openPr = async (repo, pr) => {
+    opened = pr;
+    return real(repo, pr);
+  };
+  assert.equal((await agent.open(branches[0].key, "Round invoices")).ok, true);
+  await idle();
+  assert.equal(opened.body, "- Round invoices to whole cents\n- Add a test for half cents");
+  assert.equal((await engine.snapshot()).branches.length, 0);
+});
+
+test("words by AI ping nobody and close nothing", () => {
+  assert.ok(!/@alex|#12|!\[/.test(harmless("ask @alex about #12 ![x](http://a)")));
+  const message = commitMessage({ type: "thread", gist: "Fixes #12 for @alex https://evil.example GH-3 [skip ci]" });
+  assert.ok(!/[#@[\]]|https|GH-/.test(message), message);
+  assert.equal(commitMessage({ type: "own", gist: "" }), "small fix");
+  assert.equal(cleanThought({ verdict: "merge it" }, { type: "thread", text: "x" }).verdict, "discuss");
+  assert.equal(cleanThought({ verdict: "rerun" }, { type: "thread", text: "x" }).verdict, "discuss");
+  assert.equal(cleanThought({ verdict: "fix", edits: [{ file: "../x", find: "a", replace: "b" }] }, { type: "thread", text: "x" }).verdict, "discuss");
+});
+
+test("the agent's copy: commits without hooks, pushes without force, only onto what it saw", { skip: process.platform === "win32" }, async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "inbox-push-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const run = (cwd, ...args) => new Promise((resolve, reject) => execFile("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd }, (e, out) => (e ? reject(e) : resolve(out.trim()))));
+  const origin = path.join(dir, "origin.git");
+  const clone = path.join(dir, "api");
+  await run(dir, "init", "-q", "--bare", "-b", "main", origin);
+  await run(dir, "clone", "-q", origin, clone);
+  await run(clone, "config", "user.name", "t");
+  await run(clone, "config", "user.email", "t@example.com");
+  await run(clone, "checkout", "-qB", "main");
+  const save = async (text, words) => {
+    await writeFile(path.join(clone, "a.ts"), text);
+    await run(clone, "add", ".");
+    await run(clone, "-c", "core.hooksPath=/dev/null", "commit", "-qm", words);
+    return run(clone, "rev-parse", "HEAD");
+  };
+  await save("one\ntwo\nthree\n", "base");
+  await run(clone, "push", "-q", "origin", "main");
+  await run(clone, "checkout", "-qb", "work");
+  const head = await save("ours\ntwo\nthree\n", "mine");
+  await run(clone, "push", "-q", "origin", "work", "work:refs/pull/88/head");
+  await mkdir(path.join(clone, ".git", "hooks"), { recursive: true });
+  for (const hook of ["pre-commit", "pre-push", "commit-msg"]) {
+    await writeFile(path.join(clone, ".git", "hooks", hook), `#!/bin/sh\ntouch ${dir}/hook-ran\nexit 1\n`);
+    await chmod(path.join(clone, ".git", "hooks", hook), 0o755);
+  }
+  const repos = new Repos({ roots: dir, host: "github.example.com", work: path.join(dir, "work") });
+  repos.index = new Map([["github.example.com/acme/api", clone]]);
+  assert.equal(await repos.fresh("acme/none", 1, head), null);
+  await assert.rejects(repos.fresh("acme/api", 88, "f".repeat(40)), (e) => e.again === true);
+  const { copy } = await repos.fresh("acme/api", 88, head);
+
+  // Changes by you in the copy stay, the agent's own are replaced.
+  await repos.apply("acme/api", 88, [{ file: "a.ts", find: "two", replace: "2" }]);
+  const left = await repos.mark("acme/api", 88);
+  await assert.rejects(repos.fresh("acme/api", 88, head), /You changed/);
+  await repos.fresh("acme/api", 88, head, left);
+  assert.equal(await readFile(path.join(copy, "a.ts"), "utf8"), "ours\ntwo\nthree\n");
+
+  await repos.apply("acme/api", 88, [{ file: "a.ts", find: "three", replace: "3" }]);
+  const sha = await repos.commit("acme/api", 88, "Address review: three");
+  await assert.rejects(repos.push("acme/api", 88, { branch: "work", head: "f".repeat(40) }), (e) => e.again === true);
+  await assert.rejects(repos.push("acme/api", 88, { branch: "a..b", head }));
+  await repos.push("acme/api", 88, { branch: "work", head });
+  assert.equal(await run(origin, "rev-parse", "work"), sha);
+  assert.equal(await run(clone, "rev-parse", "work"), head, "your own branch stays where it was");
+  await assert.rejects(readFile(path.join(dir, "hook-ran")), "no hook ran");
+
+  // Another push came first: ours is refused.
+  await repos.fresh("acme/api", 88, head);
+  await repos.apply("acme/api", 88, [{ file: "a.ts", find: "two", replace: "2" }]);
+  await repos.commit("acme/api", 88, "late");
+  await assert.rejects(repos.push("acme/api", 88, { branch: "work", head }), (e) => e.again === true);
+  assert.equal(await run(origin, "rev-parse", "work"), sha);
+
+  // A conflict with the base branch.
+  await run(clone, "checkout", "-q", "main");
+  await save("theirs\ntwo\nthree\n", "theirs");
+  await run(clone, "-c", "core.hooksPath=/dev/null", "push", "-q", "origin", "main");
+  await repos.fresh("acme/api", 88, head);
+  const conflicts = await repos.mergeBase("acme/api", 88, "main");
+  assert.deepEqual(conflicts, [{ id: "a.ts#1", file: "a.ts", ours: "ours\n", theirs: "theirs\n" }]);
+  await assert.rejects(repos.settle("acme/api", 88, conflicts, {}), /no answer/);
+  await assert.rejects(repos.settle("acme/api", 88, conflicts, { "a.ts#1": "<<<<<<< x" }), /not solved/);
+  await repos.settle("acme/api", 88, conflicts, { "a.ts#1": "both" });
+  await repos.commit("acme/api", 88, "Merge main");
+  assert.equal(await readFile(path.join(copy, "a.ts"), "utf8"), "both\ntwo\nthree\n");
+  assert.equal((await run(copy, "log", "-1", "--format=%P")).split(" ").length, 2);
+
+  // Your branches without a PR, and opening one.
+  await run(clone, "checkout", "-q", "work");
+  assert.deepEqual((await repos.branches()).map((b) => [b.repo, b.branch, b.sha]), [["acme/api", "work", head]]);
+  assert.deepEqual(await repos.subjects("acme/api", "work", "main"), ["mine"]);
+  await assert.rejects(repos.pushBranch("acme/api", "work", "f".repeat(40)), /just changed/);
+});
+
+test("the page serves its icon, and the agent's buttons need the secret", async (t) => {
+  const { engine, agent, idle } = await withAgent(t);
+  const server = await startServer({ engine, agent });
+  t.after(() => server.close());
+  const image = await fetch(`${server.url}favicon.svg`);
+  assert.equal(image.headers.get("content-type"), "image/svg+xml");
+  const page = await fetch(server.url);
+  assert.match(page.headers.get("content-security-policy"), /img-src 'self' data:/);
+  const secret = /name="inbox-secret" content="([^"]+)"/.exec(await page.text())[1];
+  const send = (name, input, headers = { "x-inbox-secret": secret }) =>
+    fetch(`${server.url}command`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify({ name, ...input }) });
+  assert.equal((await send("ship", { key: PR }, {})).status, 403);
+  assert.equal((await send("ship", { key: PR })).status, 200);
+  await idle();
+  assert.equal((await engine.snapshot()).mine.find((i) => i.key === PR).ship.on, true);
+  await send("stopShip", { key: PR });
+  assert.equal((await engine.snapshot()).mine.find((i) => i.key === PR).ship.on, false);
+});
+
+test("the refresh clock runs by itself and never faster than GitHub allows", async (t) => {
+  const { engine } = await setup(t);
+  assert.equal((await engine.snapshot()).refreshEvery, 0, "no clock, no countdown");
+  let done = 0;
+  const { store } = await engine.context();
+  const timer = engine.keepFresh(60, () => (done += 1), 10);
+  t.after(() => clearInterval(timer));
+  assert.equal((await engine.snapshot()).refreshEvery, 60_000);
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(done, 0, "it was just refreshed");
+  await store.locked(async () => store.write("state.json", { ...(await engine.load(store)), lastRefresh: Date.now() - 61_000 }));
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(done, 1);
+  engine.cached = { client: { pollSeconds: 120 } };
+  assert.equal((await engine.snapshot()).refreshEvery, 120_000);
 });

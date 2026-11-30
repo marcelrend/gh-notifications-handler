@@ -1,20 +1,31 @@
-// Finds your local clones and keeps separate working copies for PR fixes. Never commits or pushes.
+// Finds your local clones and keeps separate working copies for PR fixes.
+// Only the agent commits and pushes, from its own copy, on PRs you put on Ship. Never with force.
 import { execFile } from "node:child_process";
 import { lstat, mkdir, readFile, readdir, realpath, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import { safePath } from "./cards.mjs";
 
 const run = promisify(execFile);
 const exists = (p) => stat(p).then(() => true, () => false);
 const DEPTH = 3;
+const RECENT_MS = 14 * 86_400_000;
+// Hooks would run code from the copy, which holds AI's edits. Your checks on GitHub run instead.
+const NO_HOOKS = ["-c", "core.hooksPath=/dev/null"];
+const CONFLICT = /^<{7} [^\n]*\n([\s\S]*?)(?:^\|{7}[^\n]*\n[\s\S]*?)?^={7}\r?\n([\s\S]*?)^>{7} [^\n]*(?:\n|$)/gm;
+const MARKER = /^(<{7}|={7}|>{7}|\|{7})( |\r?$)/m;
 
 async function git(dir, ...args) {
+  return gitIn(dir, args);
+}
+
+async function gitIn(dir, args, timeout = 120_000) {
   const { stdout } = await run("git", ["-C", dir, ...args], {
-    timeout: 120_000, maxBuffer: 20_000_000, windowsHide: true, env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" },
+    timeout, maxBuffer: 20_000_000, windowsHide: true, env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never", SSH_ASKPASS_REQUIRE: "never", GIT_EDITOR: "true" },
   }).catch((error) => {
-    throw new Error(`git ${args[0]}: ${String(error.stderr || error.message).trim().split("\n").at(-1).slice(0, 160)}`);
+    throw new Error(`git ${args.find((a) => /^[a-z]/.test(a) && !a.includes("="))}: ${String(error.stderr || error.message).trim().split("\n").at(-1).slice(0, 160)}`);
   });
   return stdout;
 }
@@ -88,7 +99,7 @@ export class Repos {
   }
 
   // Applies edits only when each one fits exactly once. All or nothing.
-  async apply(repo, number, edits) {
+  async apply(repo, number, edits, { dry = false } = {}) {
     const { copy } = this.folder(repo, number);
     if (!(await exists(copy))) throw new Error("There is no working copy of this repo.");
     const root = await realpath(copy);
@@ -104,7 +115,132 @@ export class Repos {
       if (text.split(edit.find).length !== 2) throw new Error(`The fix no longer fits ${file}.`);
       texts.set(full, text.split(edit.find).join(edit.replace));
     }
-    for (const [full, text] of texts) await writeFile(full, text);
+    if (!dry) for (const [full, text] of texts) await writeFile(full, text);
     return { copy };
+  }
+
+  // ---- for the agent ---------------------------------------------------
+
+  // The copy exactly at this commit. `left` is what the agent itself left there. Anything else is yours and stays.
+  async fresh(repo, number, head, left = null) {
+    const place = await this.checkout(repo, number);
+    if (!place) return null;
+    const { copy } = place;
+    if (place.changed) {
+      if (!left || (await this.mark(repo, number)) !== left) throw new Error("You changed the agent's copy. Undo or move that first.");
+      await git(copy, "reset", "--quiet", "--hard");
+      await this.checkout(repo, number);
+    }
+    if ((await git(copy, "rev-parse", "HEAD")).trim() !== head) throw Object.assign(new Error("The PR just changed."), { again: true });
+    return place;
+  }
+
+  // Changes when anything in the copy changes.
+  async mark(repo, number) {
+    const { copy } = this.folder(repo, number);
+    const all = (await git(copy, "status", "--porcelain")) + (await git(copy, "diff", "HEAD"));
+    return createHash("sha256").update(all).digest("hex");
+  }
+
+  async commit(repo, number, message) {
+    const { copy } = this.folder(repo, number);
+    await git(copy, ...NO_HOOKS, "commit", "--quiet", "--all", "--message", message);
+    return (await git(copy, "rev-parse", "HEAD")).trim();
+  }
+
+  // A normal push of the copy to the branch of the PR, only when that branch is still where we started.
+  async push(repo, number, { branch, head }) {
+    const { copy } = this.folder(repo, number);
+    await git(copy, "check-ref-format", `refs/heads/${branch}`);
+    const there = (await git(copy, "ls-remote", "origin", `refs/heads/${branch}`)).split(/\s/)[0];
+    if (there !== head) throw Object.assign(new Error("The PR just changed."), { again: true });
+    await git(copy, ...NO_HOOKS, "push", "--quiet", "origin", `HEAD:refs/heads/${branch}`);
+  }
+
+  // Brings the base branch in. Returns the conflicts as [{ id, file, ours, theirs }], or null when AI cannot solve this kind.
+  async mergeBase(repo, number, base) {
+    const { copy } = this.folder(repo, number);
+    await git(copy, "check-ref-format", `refs/heads/${base}`);
+    await git(copy, "fetch", "--quiet", "origin", `refs/heads/${base}`);
+    const target = (await git(copy, "rev-parse", "FETCH_HEAD")).trim();
+    const problem = await git(copy, ...NO_HOOKS, "-c", "rerere.enabled=false", "-c", "merge.conflictStyle=merge", "merge", "--quiet", "--no-commit", "--no-ff", target).then(() => null, (e) => e);
+    const files = (await git(copy, "diff", "--name-only", "--diff-filter=U", "-z")).split("\0").filter(Boolean);
+    if (problem && !files.length) throw problem;
+    const out = [];
+    for (const file of files) {
+      const full = path.join(copy, file);
+      const stages = (await git(copy, "ls-files", "-u", "--", file)).trim().split("\n").length;
+      const info = await lstat(full).catch(() => null);
+      if (!safePath(file) || stages < 3 || !info?.isFile()) return null;
+      const text = await readFile(full, "utf8");
+      const found = [...text.matchAll(CONFLICT)];
+      if (!found.length || MARKER.test(text.replace(CONFLICT, ""))) return null;
+      found.forEach((m, n) => out.push({ id: `${file}#${n + 1}`, file, ours: m[1], theirs: m[2] }));
+    }
+    return out;
+  }
+
+  // Puts one text in place of each conflict of an unfinished merge. All or nothing.
+  async settle(repo, number, conflicts, texts) {
+    const { copy } = this.folder(repo, number);
+    const ready = new Map();
+    for (const file of new Set(conflicts.map((c) => c.file))) {
+      let n = 0;
+      const text = (await readFile(path.join(copy, file), "utf8")).replace(CONFLICT, () => {
+        n += 1;
+        const answer = texts[`${file}#${n}`];
+        if (typeof answer !== "string") throw new Error("A conflict has no answer.");
+        return answer === "" || answer.endsWith("\n") ? answer : `${answer}\n`;
+      });
+      if (MARKER.test(text)) throw new Error("A conflict is not solved.");
+      ready.set(file, text);
+    }
+    for (const [file, text] of ready) await writeFile(path.join(copy, file), text);
+    for (const file of ready.keys()) await git(copy, "add", "--", file);
+  }
+
+  // Throws away an unfinished merge in the copy. Only called right after we made it.
+  async undo(repo, number) {
+    await git(this.folder(repo, number).copy, "reset", "--quiet", "--hard");
+  }
+
+  // The branch you are on in each clone, when you committed on it lately.
+  async branches(now = Date.now()) {
+    await this.load();
+    const start = `${this.host}/`.toLowerCase();
+    const out = [];
+    for (const [name, dir] of [...this.index].filter(([n]) => n.startsWith(start)).slice(0, 100)) {
+      const branch = (await git(dir, "symbolic-ref", "--quiet", "--short", "HEAD").catch(() => "")).trim();
+      if (!branch || ["main", "master", "develop"].includes(branch)) continue;
+      const [at, sha, email] = (await git(dir, "log", "-1", "--format=%ct%n%H%n%ae").catch(() => "")).trim().split("\n");
+      const me = (await git(dir, "config", "user.email").catch(() => "")).trim();
+      if (!sha || email !== me || now - Number(at) * 1000 > RECENT_MS) continue;
+      out.push({ repo: name.slice(start.length), branch, sha, at: new Date(Number(at) * 1000).toISOString() });
+    }
+    return out;
+  }
+
+  // Commit subjects that are on the branch and not on the base, oldest first.
+  async subjects(repo, branch, base) {
+    const clone = await this.find(repo);
+    const text = await git(clone, "log", "--reverse", "--no-merges", "--format=%s", "--max-count=30", `refs/remotes/origin/${base}..refs/heads/${branch}`);
+    return text.trim().split("\n").filter(Boolean);
+  }
+
+  async template(repo) {
+    const clone = await this.find(repo);
+    for (const name of [".github/pull_request_template.md", ".github/PULL_REQUEST_TEMPLATE.md", "pull_request_template.md"]) {
+      const text = await readFile(path.join(clone, name), "utf8").catch(() => null);
+      if (text) return text.slice(0, 10_000);
+    }
+    return "";
+  }
+
+  // Pushes your own commits, exactly as you would. Your hooks run, because these are your commits.
+  async pushBranch(repo, branch, sha) {
+    const clone = await this.find(repo);
+    const now = (await git(clone, "rev-parse", `refs/heads/${branch}`)).trim();
+    if (now !== sha) throw new Error("The branch just changed. Look again.");
+    await gitIn(clone, ["push", "--quiet", "origin", `${sha}:refs/heads/${branch}`], 15 * 60_000);
   }
 }

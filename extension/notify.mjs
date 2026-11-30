@@ -74,6 +74,11 @@ export class Notifier {
     });
   }
 
+  async quiet(title, body, target) {
+    if (this.platform !== "linux") return;
+    await this.send(title, body, target).catch((error) => void (this.error = error.message));
+  }
+
   // Never throws: a failing desktop must not stop the inbox.
   async announce(items) {
     try {

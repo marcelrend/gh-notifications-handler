@@ -42,15 +42,19 @@ export function safePath(value) {
   return bad || parts.some((p) => p === ".." || p === "." || p === "" || p.toLowerCase() === ".git") ? null : file;
 }
 
+export function cleanEdits(raw) {
+  return array(raw, LIMITS.edits)
+    .map((e) => ({ file: safePath(e?.file), find: String(e?.find ?? ""), replace: String(e?.replace ?? "") }))
+    .filter((e) => e.file && e.find && e.find !== e.replace && e.find.length + e.replace.length < 20_000);
+}
+
 export function cleanRemarks(raw, known) {
   const byId = new Map(known.map((k) => [k.id, k]));
   const out = [];
   for (const r of array(raw, LIMITS.remarks)) {
     const source = byId.get(String(r?.id));
     if (!source || out.some((o) => o.id === source.id)) continue;
-    const edits = array(r.edits, LIMITS.edits)
-      .map((e) => ({ file: safePath(e?.file), find: String(e?.find ?? ""), replace: String(e?.replace ?? "") }))
-      .filter((e) => e.file && e.find && e.find !== e.replace && e.find.length + e.replace.length < 20_000);
+    const edits = cleanEdits(r.edits);
     const verdict = pick(r.verdict, VERDICTS, "discuss");
     out.push({
       id: source.id, who: source.who, url: source.url, path: source.path ?? null,

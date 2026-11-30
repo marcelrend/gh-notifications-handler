@@ -24,6 +24,7 @@ const ICONS = {
   plug: "M12 3v12 M7 10l5 5 5-5 M4 20h16", mute: "M6 16V11a6 6 0 0 1 9-5 M18 11v5l2 2H8 M10 21h4 M3 3l18 18",
   robot: "M5 9h14v10H5z M12 9V5 M9 14h.01 M15 14h.01 M2 13v3 M22 13v3",
   sun: "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z M12 2v2 M12 20v2 M2 12h2 M20 12h2 M5 5l1 1 M18 18l1 1 M5 19l1-1 M18 6l1-1", wind: "M3 9h11a3 3 0 1 0-3-3 M3 14h15a3 3 0 1 1-3 3 M3 19h6",
+  lock: "M6 11h12v9H6z M8 11V8a4 4 0 0 1 8 0v3", stop: "M7 7h10v10H7z", down: "M6 9l6 6 6-6", up: "M6 15l6-6 6 6",
   flag: "M5 21V4h13l-3 4 3 4H5", copy: "M9 9h11v11H9z M5 15H4V4h11v1",
 };
 const ASK = { review: ["eye", "Review"], answer: ["bubble", "Answer"], approve: ["check", "Approve"], fix: ["wrench", "Fix"], look: ["bell", "Look"] };
@@ -157,41 +158,47 @@ async function load(force = false) {
 
 function drawWork() {
   const { active, failed } = state.jobs;
-  const label = { prepare: "Preparing", remarks: "Checking remarks", learn: "Learning" }[active[0]?.kind];
+  const label = { prepare: "Preparing", remarks: "Checking remarks", learn: "Learning", agent: "Agent works" }[active[0]?.kind];
   $("work").replaceChildren(...(label ? [el("span", { className: "pulse" }), label] : state.demo ? ["Pretend data"] : []));
   const problem = state.error ?? failed[0] ?? state.notifyError;
   $("error").hidden = !problem;
   $("error").textContent = problem ?? "";
-  document.title = waitingNow().length ? `(${waitingNow().length}) Inbox` : "Inbox";
+  const waits = waitingNow().length + state.questions.length;
+  document.title = waits ? `(${waits}) Inbox` : "Inbox";
+  tick();
 }
 
 function draw() {
   const scroll = window.scrollY;
   const focus = main.contains(document.activeElement) ? document.activeElement.closest("[data-key]")?.dataset.key : null;
-  for (const b of document.querySelectorAll("#nav button")) b.setAttribute("aria-pressed", String(b.dataset.view === view));
+  for (const b of document.querySelectorAll("#nav button")) {
+    b.setAttribute("aria-selected", String(b.dataset.view === view));
+    b.tabIndex = b.dataset.view === view ? 0 : -1;
+  }
   main.replaceChildren(...{ board: drawBoard, rules: drawRules, log: drawLog, settings: drawSettings }[view]().filter(Boolean));
   if (focus) main.querySelector(`[data-key="${CSS.escape(focus)}"]`)?.focus({ preventScroll: true });
   window.scrollTo(0, scroll);
 }
 
-const title = (name, n = 0) => el("h2", {}, name, n > 0 && el("span", { className: "n" }, String(n)));
+const title = (name, n = 0, hint = "") => el("h2", {}, name, n > 0 && el("span", { className: "n" }, String(n)), hint && el("small", {}, hint));
 
 // ---- board -------------------------------------------------------------
 
 function drawBoard() {
   if (state.away) return drawAway();
-  const { waiting, mine, rest, hidden, landings } = state;
+  const { waiting, mine, rest, hidden, landings, questions, branches } = state;
   return [
-    title("Waiting for you", waitingNow().length),
-    waiting.length ? el("div", { className: "tiles" }, ...waiting.map(drawTile)) : el("div", { className: "calm" }, icon("check"), "Nobody is waiting."),
-    mine.length > 0 && title("Your delivery", mine.length),
-    mine.length > 0 && el("div", { className: "tracks" }, drawNames(), ...mine.map(drawTrack)),
+    title("Waiting for you", waitingNow().length + questions.length),
+    waiting.length + questions.length ? el("div", { className: "tiles" }, ...questions.map(drawQuestion), ...waiting.map(drawTile)) : el("div", { className: "calm" }, icon("check"), "Nobody is waiting."),
+    mine.length + branches.length > 0 && title("Your delivery", mine.length),
+    mine.length + branches.length > 0 && el("div", { className: "tracks" }, mine.length > 0 && drawNames(), ...mine.map(drawTrack), ...branches.map(drawBranch)),
     landings.length > 0 && title("Where it landed"),
     landings.length > 0 && el("div", { className: "tracks" }, ...landings.map(drawLanding)),
     state.stuck.length > 0 && title("Stuck updates", state.stuck.length),
     state.stuck.length > 0 && el("div", { className: "piles" }, ...drawStuck()),
-    (rest.length > 0 || hidden.length > 0 || state.skipped > 0 || ideas() > 0) && title("The rest", rest.length),
-    el("div", { className: "piles" }, ...drawPiles()),
+    (rest.length + hidden.length + state.skipped + ideas() + clearedToday().length > 0) && title("No action needed", rest.length, "Nobody waits for you here"),
+    el("div", { className: "cards" }, ...drawPiles()),
+    el("div", { className: "piles after" }, ...drawAfter()),
   ];
 }
 
@@ -283,6 +290,7 @@ function drawAway() {
   return [
     el("h2", { className: "welcome" }, icon("sun"), "Welcome back", el("span", { className: "n" }, `${days} day${days === 1 ? "" : "s"}`)),
     el("div", { className: "packs" },
+      card("Questions by the agent", "wait", "robot", state.questions.length, () => show("question", state.questions[0].id)),
       card("Still waits for you", "wait", "bell", waits.length, () => show("item", waits[0].key)),
       card("Your own PRs", "own", "merge", mine.length, () => show("item", mine[0].key)),
       card("Settled without you", "ok", "check", settled.length, () => show("settled", ""), loose(settled)),
@@ -358,7 +366,7 @@ function line(list, draw) {
   return node;
 }
 
-const drawNames = () => el("div", { className: "track names", "aria-hidden": "true" }, el("span", {}), line(stops(state.mine[0]), ([name]) => el("span", {}, name)), el("span", {}));
+const drawNames = () => el("div", { className: "trackrow names", "aria-hidden": "true" }, el("div", { className: "track" }, el("span", {}), line(stops(state.mine[0]), ([name]) => el("span", {}, name)), el("span", {})));
 
 function drawTrack(item) {
   const list = stops(item);
@@ -367,9 +375,126 @@ function drawTrack(item) {
     name === "AI review" && now === "bad" ? String(item.aiReview.open) : icon(now === "done" ? "check" : now === "bad" ? "warn" : picture)));
   bar.setAttribute("role", "img");
   bar.setAttribute("aria-label", list.map(([name, , , text]) => `${name}: ${text}`).join(", "));
-  return el("button", { className: "track", "data-key": item.key, onclick: () => show("item", item.key) },
-    el("span", { className: "head" }, el("span", {}, headline(item)), el("span", { className: `say ${words === "Ready to merge" ? "done" : tone}` }, words)),
-    bar, el("span", { className: "who" }, ...blockers(item)));
+  const asks = item.ship?.on ? item.ship.asks : 0;
+  const say = asks ? el("span", { className: "say bad" }, `${asks} question${asks === 1 ? "" : "s"} for you`)
+    : el("span", { className: `say ${words === "Ready to merge" ? "done" : tone}` }, atWork(item) && el("span", { className: "pulse" }), item.ship?.on ? `Agent: ${words}` : words);
+  return el("div", { className: "trackrow" },
+    el("button", { className: "track", "data-key": item.key, onclick: () => show("item", item.key) }, el("span", { className: "head" }, el("span", {}, headline(item)), say), bar, el("span", { className: "who" }, ...blockers(item))),
+    item.lane === "ready" && !item.ship?.on ? mergeLink(item) : shipButton(item));
+}
+
+const mergeLink = (item) => web(item.url) && el("a", { className: "ship", href: item.url, target: "_blank", rel: "noreferrer noopener", "aria-label": `Merge ${headline(item)}`, title: "Opens GitHub, where you merge it" }, icon("merge"), "Merge");
+
+// ---- Ship: the agent works on your own PR ------------------------------
+
+const atWork = (item) => state.jobs.active.some((j) => j.kind === "agent" && j.key === item.key);
+const stopShip = (key) => act(() => command("stopShip", { key }), "Agent stopped, work kept");
+
+function shipButton(item, look = "ship") {
+  const on = item.ship?.on;
+  return el("button", {
+    className: on ? `${look} on` : look, "data-key": `ship ${item.key}`, "aria-label": `${on ? "Stop the agent on" : "Ship"} ${headline(item)}`,
+    title: on ? "Stop the agent. Its work is kept." : "The agent reviews it, then handles checks, conflicts and comments. You merge.",
+    onclick: () => (on ? stopShip(item.key) : act(() => command("ship", { key: item.key }))),
+  }, icon(on ? "stop" : "rocket"), on ? "Stop" : "Ship");
+}
+
+// A branch you pushed or committed to lately, without a PR.
+function drawBranch(b) {
+  const open = () => show("branch", b.key);
+  return el("div", { className: "trackrow" },
+    el("button", { className: "track", "data-key": `branch ${b.key}`, onclick: open },
+      el("span", { className: "head" }, el("span", {}, b.commits[0]), el("span", { className: "say" }, "No PR yet")), el("span", { className: "fact mono" }, b.branch), el("span", { className: "who" }, ago(b.at))),
+    el("button", { className: "ship", "aria-label": `Ship ${b.branch}`, title: "Opens the PR, then the agent takes it from there", onclick: open }, icon("rocket"), "Ship"));
+}
+
+function branchSheet(key) {
+  const b = state.branches.find((x) => x.key === key);
+  if (!b) return null;
+  const id = `branch ${key}`;
+  const value = () => drafts.get(id) ?? (b.commits.length === 1 ? b.commits[0] : b.branch.split("/").at(-1).replace(/[-_]+/g, " ").replace(/^./, (c) => c.toUpperCase()));
+  const open = async () => {
+    const result = await act(() => command("openBranch", { key, title: value() }), "PR opened, the agent works on it");
+    if (result?.ok !== false) sheet.close();
+  };
+  return [
+    top(icon("rocket"), el("span", {}, `${b.repo.split("/")[1]} · ${b.branch}`)),
+    el("label", { className: "field wide" }, el("span", {}, "Title of the PR"), el("input", { type: "text", value: value(), oninput: (e) => drafts.set(id, e.target.value) })),
+    el("ul", { className: "chips" }, ...b.commits.slice(0, 8).map((c) => el("li", {}, icon("pen"), el("span", {}, c)))),
+    el("div", { className: "buttons" }, el("button", { className: "button main", onclick: open }, icon("rocket"), "Open PR and ship"),
+      el("button", { className: "button quiet", title: "Until it has new commits", onclick: () => act(() => command("hideBranch", { key })) }, icon("x"), "Hide")),
+  ];
+}
+
+const pictureOf = (q, small = false) => (q.who ? avatar(q.who, small) : el("span", { className: "bot" }, icon("robot")));
+// These are only answered after you saw what would be sent.
+const SEE = { push: ["eye", "Look at the fix"], send: ["eye", "Read the reply"] };
+
+function drawQuestion(q) {
+  const open = () => show("question", q.id);
+  const go = (b) => (SEE[b.id] ? open() : answer(q, b.id));
+  const list = q.buttons.filter((b) => b.id !== "keep");
+  return el("div", { className: "tile asks" },
+    el("button", { className: "open", "data-key": q.id, onclick: open, "aria-label": `Question by the agent: ${q.title}, on ${q.about}` },
+      el("span", { className: "top" }, pictureOf(q), icon("robot")),
+      el("span", { className: "head" }, q.title),
+      el("span", { className: "foot" }, `${q.who ?? "Agent"} on ${q.about}`)),
+    el("span", { className: "answers" }, ...list.map((b, n) => el("button", { className: n ? "" : "first", onclick: () => go(b) }, SEE[b.id]?.[1] ?? b.label))));
+}
+
+async function answer(q, choice, text = "") {
+  // You do it yourself: go where it is.
+  if (choice === "mine" && web(q.url)) window.open(q.url, "_blank", "noreferrer,noopener");
+  const result = await act(() => command("answer", { key: q.key, task: q.task, choice, text }), choice === "stop" ? "Agent stopped, work kept" : "");
+  if (result?.ok === false) return;
+  drafts.delete(`reply ${q.id}`);
+  drafts.delete(`tell ${q.id}`);
+  if (open?.kind !== "question" && sheet.open) return;
+  const following = state.questions.find((x) => x.id !== q.id);
+  if (sheet.open && following) show("question", following.id);
+  else if (sheet.open) sheet.close();
+}
+
+const diff = (e) => e.find && el("div", { className: "diff", title: e.file }, el("b", {}, e.file), el("del", {}, e.find), el("ins", {}, e.replace));
+
+function questionSheet(id) {
+  const q = state.questions.find((x) => x.id === id);
+  if (!q) return null;
+  const tell = `tell ${id}`;
+  const say = () => answer(q, "tell", drafts.get(tell) ?? "");
+  const sends = q.buttons.some((b) => b.id === "send");
+  const many = q.options.some((o) => o.edits.length || o.reply);
+  return [
+    top(pictureOf(q), el("span", {}, `${q.who ?? "Agent"} on ${q.about}`)),
+    el("h3", {}, q.title),
+    el("ul", { className: "chips" },
+      q.problem && el("li", { className: "doubt" }, icon("warn"), el("span", {}, q.problem)),
+      q.explain && el("li", {}, icon("robot"), el("span", {}, q.explain)),
+      q.said && el("li", {}, icon("bubble"), el("span", {}, q.said))),
+    ...q.edits.map(diff),
+    ...q.solved.map((s) => el("div", { className: "diff" }, el("b", {}, s.file), el("ins", {}, s.text))),
+    ...(many ? q.options.map((o) => el("div", { className: "option" }, el("strong", {}, o.label), o.reply && el("span", {}, o.reply), ...o.edits.map(diff))) : []),
+    sends ? replyBox(`reply ${id}`, q.reply, "Sent to GitHub when you click Send reply")
+      : q.reply && !q.options.length && el("ul", { className: "chips" }, el("li", { title: "The reply that goes with it" }, icon("pen"), el("span", {}, q.reply))),
+    el("div", { className: "buttons" },
+      ...q.buttons.map((b, n) => el("button", { className: n ? "button" : "button main", onclick: () => answer(q, b.id, b.id === "send" ? drafts.get(`reply ${id}`) ?? q.reply : "") }, b.label)),
+      q.task !== "limit" && link(q, "Open", false)),
+    q.tell && el("div", { className: "tell" },
+      el("input", { type: "text", "aria-label": "Tell the agent what to do", placeholder: "Or tell the agent what to do", value: drafts.get(tell) ?? "", oninput: (e) => drafts.set(tell, e.target.value), onkeydown: (e) => e.key === "Enter" && say() }),
+      iconButton("bubble", "Tell the agent", say)),
+    el("button", { className: "stopline", onclick: () => stopShip(q.key) }, icon("stop"), "Stop the agent on this PR"),
+  ];
+}
+
+// What the agent did, and what it wants to know.
+function agentPanel(item) {
+  const s = item.ship;
+  if (!s || (!s.on && !s.log.length)) return null;
+  return el("div", { className: "agent" },
+    el("div", { className: "agent-top" }, icon("robot"), el("strong", {}, s.on ? (atWork(item) ? "Agent works" : s.asks ? "Agent has questions" : "Agent keeps watch") : "Agent is off"), atWork(item) && el("span", { className: "pulse" })),
+    s.note && el("span", { className: "hint" }, icon("warn"), s.note),
+    s.on && el("div", { className: "answers" }, ...state.questions.filter((q) => q.key === item.key).map((q) => el("button", { className: "first", onclick: () => show("question", q.id) }, icon("question"), q.title))),
+    el("ul", { className: "log" }, ...s.log.map((l) => el("li", {}, icon(l.icon), el("span", {}, l.text), el("span", { className: "age" }, ago(l.at))))));
 }
 
 const STUCK = { conflict: ["merge", "Merge conflict"], failed: ["warn", "Checks failed"], changes: ["pen", "Changes requested"], hanging: ["gear", "Checks hang"], review: ["eye", "Waits for review"], old: ["clock", "Not merged"] };
@@ -391,6 +516,7 @@ function stuckSheet(why) {
 }
 
 function blockers(item) {
+  if (item.ship?.on && item.lane !== "ready") return [el("span", { className: "badge own" }, icon("robot"), item.ship.asks ? String(item.ship.asks) : "")];
   if (item.lane === "act") {
     const n = item.remarks?.filter((r) => !r.used).length;
     return [el("span", { className: "badge" }, icon("wrench"), n ? String(n) : "")];
@@ -410,28 +536,85 @@ function piles(items) {
   return [...map.values()].sort((a, b) => b.items.length - a.items.length);
 }
 
-function drawPiles() {
-  const out = piles(state.rest).map((pile) => {
-    const loose = pile.items.filter((i) => !i.protected);
-    return el("span", { className: pile.id === "off" ? "pile off" : "pile" },
-      el("button", { onclick: () => show("pile", pile.id) }, icon(pile.icon), pile.name, pile.items.length > 1 && el("b", {}, String(pile.items.length))),
-      loose.length > 0 && el("button", { className: "x", "aria-label": pile.id === "off" ? `Clear ${pile.name}` : `Don't care about ${pile.name}`, title: pile.id === "off" ? "Clear" : "Don't care", onclick: () => skip(loose) }, icon("x")));
-  });
-  if (state.hidden.length) {
-    out.push(el("span", { className: "pile" },
-      el("button", { onclick: () => show("hidden", "") }, icon("flag"), "By your rules", el("b", {}, String(state.hidden.length))),
-      el("button", { className: "x", "aria-label": "Clear what your rules match", title: "Clear", onclick: clearHidden }, icon("x"))));
+// Why nobody waits for you, in plain words.
+const ROLE = {
+  subscribed: "You follow this repo", manual: "You follow this one", author: "You opened it", comment: "You commented on it", mention: "You were mentioned", team_mention: "Your team was mentioned",
+  review_requested: "Your review was asked", assign: "Assigned to you", state_change: "You changed its state", ci_activity: "A workflow you started", invitation: "You were invited", mine: "You opened it",
+};
+const OFF = { merged: ["Merged by", "Merged"], closed: ["Closed by", "Closed"], approved: ["Approved by", "Already approved"], reviewed: ["Reviewed by", "Already reviewed"], "no longer asked": ["", "Review no longer asked"] };
+const WHY = {
+  "You were mentioned": "Mentioned earlier, nothing new", "Assigned to you": "Assigned to you, nothing new", Invitation: "Invitation", "Your team was mentioned": "Your team was mentioned, not you",
+  "New comments": "People talk, not to you", "Now merged": "Merged", "Now closed": "Closed", Updated: "Only an update", "No visible change": "Nothing new to see",
+};
+function whyHere(item) {
+  if (item.off) {
+    const [by, alone] = OFF[item.off.what] ?? ["", item.off.what];
+    return item.off.who && by ? `${by} ${item.off.who}` : alone;
   }
+  if (item.type === "Release") return "A new release";
+  if (item.type === "CheckSuite" || item.type === "WorkflowRun") return "A workflow run";
+  const end = { "Now merged": "merged it", "Now closed": "closed it" }[item.why];
+  const who = end && item.changes.findLast((c) => c.kind === end)?.who;
+  if (who) return `${WHY[item.why]} by ${who}`;
+  const base = String(item.why ?? "").replace(/ \(kept: .*\)$/, "");
+  return WHY[base] ?? base;
+}
+
+const CLEAR = "Marks it Done on GitHub. You can bring it back.";
+const clearedToday = () => state.log.filter((e) => !e.restored && new Date(e.at).toDateString() === new Date().toDateString());
+
+function drawPiles() {
+  const card = (kind, id, picture, name, items, clear) => {
+    const whys = [...new Set(items.map(whyHere))];
+    return el("div", { className: kind === "pile" && id === "off" ? "card off" : "card" },
+      el("button", { className: "open", "data-key": `${kind} ${id}`, onclick: () => show(kind, id) },
+        el("span", { className: "name" }, icon(picture), el("span", {}, name), items.length > 1 && el("b", {}, String(items.length))),
+        el("span", { className: "soft" }, whys.length > 1 ? `${whys[0]} +${whys.length - 1}` : whys[0])),
+      clear && el("button", { className: "clear", "aria-label": `Clear ${name}`, title: CLEAR, onclick: clear }, icon("check"), "Clear"));
+  };
+  const out = piles(state.rest).map((pile) => {
+    const free = pile.items.filter((i) => !i.protected);
+    return card("pile", pile.id, pile.icon, pile.name, pile.items, free.length > 0 && (() => skip(free)));
+  });
+  if (state.hidden.length) out.push(card("hidden", "", "flag", "By your rules", state.hidden, clearHidden));
+  return out;
+}
+
+// What was cleared stays in reach, and what AI can learn from it.
+function drawAfter() {
+  const out = [];
+  const gone = clearedToday();
+  if (gone.length) out.push(el("span", { className: "pile" }, el("button", { "data-key": "cleared", title: "See it, or bring it back", onclick: () => show("cleared", "") }, icon("clock"), "Cleared today", el("b", {}, gone.length >= 60 ? "60+" : String(gone.length)))));
   if (ideas()) out.push(el("button", { className: "spark", onclick: () => show("ideas", "") }, icon("spark"), `${ideas()} idea${ideas() === 1 ? "" : "s"}`));
   if (state.skipped) {
     const busy = state.jobs.active.some((j) => j.kind === "learn");
-    out.push(el("button", { className: "spark", disabled: busy, title: "AI looks for patterns in what you clicked away", onclick: learn }, icon("spark"), busy ? "Learning" : `Learn from ${state.skipped}`));
+    out.push(el("button", { className: "spark", disabled: busy, title: "AI looks for patterns in what you cleared, and proposes rules", onclick: learn }, icon("spark"), busy ? "Learning" : `Learn from ${state.skipped}`));
   }
   return out;
 }
 
+function clearedRow(e) {
+  const by = e.by === "rule" ? e.why || "Your rule" : e.by === "ai" ? "AI" : "You";
+  return el("li", {}, icon({ rule: "flag", ai: "spark" }[e.by] ?? "check"),
+    el("span", { className: "two" }, web(e.url) ? el("a", { href: e.url, target: "_blank", rel: "noreferrer noopener", title: e.title }, e.title) : el("span", {}, e.title),
+      el("span", { className: "soft" }, e.restored ? "Brought back" : `${by}, ${ago(e.at) === "now" ? "just now" : `${ago(e.at)} ago`}`)),
+    e.canRestore && el("button", { className: "back", "aria-label": `Bring back ${e.title}`, onclick: () => act(() => command("restore", { id: e.id }), "Back on the board") }, icon("refresh"), "Bring back"));
+}
+
+function clearedSheet() {
+  const gone = clearedToday();
+  if (!gone.length) return null;
+  const ids = gone.filter((e) => e.canRestore).map((e) => e.id);
+  return [top(icon("clock"), el("strong", {}, "Cleared today")),
+    el("ul", { className: "orig" }, ...gone.map(clearedRow)),
+    ids.length > 1 && el("div", { className: "buttons" }, el("button", { className: "button", onclick: async () => {
+      sheet.close();
+      for (let n = 0; n < ids.length; n += 20) await act(() => command("undo", { ids: ids.slice(n, n + 20) }), "Back on the board");
+    } }, icon("refresh"), "Bring all back"))];
+}
+
 const undoSkip = (result) => act(() => command("undo", { ids: result.ids }));
-const skip = (items) => act(() => command("skip", { keys: items.map((i) => i.key) }), items.length > 1 ? `${items.length} gone` : "Gone", undoSkip);
+const skip = (items) => act(() => command("skip", { keys: items.map((i) => i.key) }), items.length > 1 ? `${items.length} cleared` : "Cleared", undoSkip);
 
 async function learn() {
   const started = act(() => command("learn"));
@@ -454,7 +637,7 @@ function show(kind, key) {
 }
 
 function drawSheet() {
-  const body = open && { item: itemSheet, pile: pileSheet, hidden: hiddenSheet, ideas: ideasSheet, stuck: stuckSheet, landing: landingSheet, settled: settledSheet, updates: updatesSheet }[open.kind](open.key);
+  const body = open && { item: itemSheet, pile: pileSheet, hidden: hiddenSheet, ideas: ideasSheet, stuck: stuckSheet, landing: landingSheet, settled: settledSheet, updates: updatesSheet, question: questionSheet, branch: branchSheet, cleared: clearedSheet }[open.kind](open.key);
   if (body) {
     const box = $("toast");
     sheet.replaceChildren(el("div", { className: "sheet" }, ...body.filter(Boolean)), box.hidden ? "" : box);
@@ -492,7 +675,7 @@ function otherSheet(item) {
       item.look?.url && ask !== "answer" && link(item, "Open", false),
       item.look?.url && ask === "answer" && link(item, "What's new", false, item.look.url),
       (item.hasThread || item.pinned || item.review === "team") && el("button", { className: "button", onclick: () => finish(item) }, icon("check"), "Done"),
-      !item.protected && el("button", { className: "button quiet", title: "Don't care", "aria-label": "Don't care", onclick: () => next(item, () => skip([item])) }, icon("x"))),
+      !item.protected && el("button", { className: "button quiet", title: CLEAR, onclick: () => next(item, () => skip([item])) }, icon("x"), "Don't care")),
     neverRow(item, item.mutes, (work) => next(item, work)),
   ];
 }
@@ -529,8 +712,8 @@ async function next(item, work) {
   else sheet.close();
 }
 
-function replyBox(id, text) {
-  return el("div", { className: "draft" }, el("span", { className: "hint" }, icon("copy"), "Draft. You paste it on GitHub, nothing is sent."), el("textarea", { "aria-label": "Your reply", placeholder: "Your reply", value: drafts.get(id) ?? text, oninput: (e) => drafts.set(id, e.target.value) }));
+function replyBox(id, text, hint = "") {
+  return el("div", { className: "draft" }, el("span", { className: "hint" }, icon(hint ? "bubble" : "copy"), hint || "Draft. You paste it on GitHub, nothing is sent."), el("textarea", { "aria-label": "Your reply", placeholder: "Your reply", value: drafts.get(id) ?? text, oninput: (e) => drafts.set(id, e.target.value) }));
 }
 
 function copyAndOpen(item, text, url, primary = true) {
@@ -559,11 +742,13 @@ function mineSheet(item) {
     el("h3", {}, headline(item)),
     facts.length > 0 && el("ul", { className: "chips" }, ...facts.map(([kind, name, text]) => el("li", { className: kind }, icon(name), el("span", {}, text)))),
     aiChip(item),
+    agentPanel(item),
     checking && el("ul", { className: "chips" }, el("li", {}, el("span", { className: "pulse" }), el("span", {}, "AI is checking the remarks"))),
-    ...(item.remarks ?? []).map((r) => remarkRow(item, r)),
+    ...(item.ship?.on ? [] : item.remarks ?? []).map((r) => remarkRow(item, r)),
     el("div", { className: "buttons" },
       canNudge && el("button", { className: "button main", onclick: async () => { await copy(nudge); toast("Nudge copied."); } }, icon("bell"), "Nudge"),
       link(item, item.lane === "ready" ? "Merge" : "Open", !canNudge && !item.remarks?.length),
+      shipButton(item, "button"),
       workspaceLink(item),
       item.hasThread && el("button", { className: "button", onclick: () => finish(item) }, icon("check"), "Seen")),
   ];
@@ -602,19 +787,37 @@ function remarkRow(item, r) {
         copyAndOpen(item, () => drafts.get(id) ?? r.reply, r.url, r.used || !r.edits.length))));
 }
 
+// One thing in a pile: why it is here, and opened: what happened and what you can do.
+function restRow(i) {
+  const id = `rest ${i.key}`;
+  const isOpen = unfolded.has(id);
+  const fold = () => {
+    if (isOpen) unfolded.delete(id);
+    else unfolded.add(id);
+    drawSheet();
+    sheet.querySelector(`[data-key="${CSS.escape(id)}"]`)?.focus({ preventScroll: true });
+  };
+  const clear = () => (i.protected ? act(() => command("act", { key: i.key, action: "done" }), "Cleared") : skip([i]));
+  const kept = /\(kept: (.*)\)$/.exec(i.why ?? "")?.[1] ?? i.protected;
+  const seen = i.changes.filter((c) => c.who || c.text).slice(-4).reverse();
+  return el("div", { className: "remark rest" },
+    el("button", { "aria-expanded": String(isOpen), "data-key": id, onclick: fold },
+      avatar(i.author ?? i.repo.split("/")[1], true),
+      el("span", { className: "two" }, el("span", {}, i.title), el("span", { className: "soft" }, `${whyHere(i)} · ${ago(i.updatedAt)}`)), icon(isOpen ? "up" : "down")),
+    isOpen && el("div", { className: "body" },
+      el("ul", { className: "chips why" },
+        ROLE[i.reason] && el("li", { title: "Why GitHub told you" }, icon("bell"), el("span", {}, ROLE[i.reason])),
+        el("li", { title: "Why nobody waits for you" }, icon("check"), el("span", {}, whyHere(i))),
+        kept && el("li", { title: "Rules and AI never clear it" }, icon("lock"), el("span", {}, `Only you can clear it: ${kept}`))),
+      seen.length > 0 && el("ul", { className: "log" }, ...seen.map((c) => el("li", {}, c.who ? avatar(c.who, true) : icon("pen"),
+        el("span", { className: "two" }, el("span", {}, `${c.who ?? ""} ${c.kind}`.trim()), c.text && el("span", { className: "soft clamp" }, c.text)), c.at && el("span", { className: "age" }, ago(c.at))))),
+      el("div", { className: "buttons" }, link(i, "Open", true), (i.hasThread || i.pinned || !i.protected) && el("button", { className: "button", title: CLEAR, onclick: clear }, icon("check"), "Clear")),
+      neverRow(i, i.mutes, (work) => work())));
+}
+
 function listSheet(items, name, picture) {
   if (!items.length) return null;
-  return [
-    top(icon(picture), el("strong", {}, name)),
-    el("ul", { className: "orig" }, ...items.map((i) => el("li", {},
-      web(i.url)
-        ? el("a", { href: i.url, target: "_blank", rel: "noreferrer noopener", title: i.title, onclick: () => void command("open", { key: i.key }).catch(() => {}) }, i.title)
-        : i.title,
-      i.off && el("span", { className: "age" }, `${i.off.who ?? ""} ${i.off.what}`.trim()),
-      i.protected
-        ? iconButton("check", `Done with ${i.title}`, () => act(() => command("act", { key: i.key, action: "done" })))
-        : iconButton("x", i.off ? `Clear ${i.title}` : `Don't care about ${i.title}`, () => skip([i]))))),
-  ];
+  return [top(icon(picture), el("strong", {}, name)), ...items.map(restRow)];
 }
 
 function pileSheet(id) {
@@ -622,7 +825,7 @@ function pileSheet(id) {
   if (!pile) return null;
   const loose = pile.items.filter((i) => !i.protected);
   return [...listSheet(pile.items, pile.name, pile.icon),
-    loose.length > 1 && el("div", { className: "buttons" }, el("button", { className: "button main", onclick: () => { sheet.close(); skip(loose); } }, icon("x"), id === "off" ? "Clear" : "Don't care")),
+    loose.length > 1 && el("div", { className: "buttons" }, el("button", { className: "button main", onclick: () => { sheet.close(); skip(loose); } }, icon("check"), `Clear ${loose.length}`)),
     pileMute(pile)];
 }
 
@@ -674,9 +877,36 @@ function drawRules() {
 
 function drawLog() {
   return [title("Cleared"), !state.log.length && el("p", {}, "Nothing yet."),
-    el("ul", { className: "orig" }, ...state.log.map((e) => el("li", {}, icon({ rule: "flag", ai: "spark" }[e.by] ?? (e.skip ? "x" : "check")),
-      web(e.url) ? el("a", { href: e.url, target: "_blank", rel: "noreferrer noopener" }, e.title) : e.title,
-      e.canRestore && iconButton("refresh", `Bring back ${e.title}`, () => act(() => command("restore", { id: e.id }), "Back")))))];
+    el("ul", { className: "orig" }, ...state.log.map(clearedRow))];
+}
+
+const STEPS = [["eye", "Explain"], ["wrench", "Fix"], ["out", "Push, reply"], ["check", "Resolve"], ["question", "Decide"]];
+const STEP_HELP = ["Tells you what is meant, and waits", "Puts the fix in a separate copy", "Pushes the fix and replies", "Resolves the thread", "Chooses when there is doubt"];
+
+// Green it does by itself, at yellow it stops and asks, a lock is never.
+function drawDials() {
+  const box = el("div", { className: "dials" });
+  const row = (name, label, picture, max) => {
+    const level = state.settings[name];
+    return el("div", { className: "dial", role: "group", "aria-label": label }, el("span", { className: "dname" }, icon(picture), label),
+      ...STEPS.map(([shape, words], i) => {
+        const n = i + 1;
+        const kind = n > max ? "locked" : n <= level ? "self" : n === level + 1 ? "asks" : "";
+        const tell = { locked: "Never", self: "By itself", asks: "Asks you first" }[kind] ?? "Not yet";
+        return el("button", {
+          className: `step ${kind}`, "data-step": name + n, disabled: n > max, "aria-pressed": String(n === level), "aria-label": `${n} ${words}: ${tell}`, title: `${STEP_HELP[i]}. ${tell}.`,
+          onclick: async () => {
+            await act(() => command("settings", { patch: { [name]: n } }));
+            const fresh = drawDials();
+            box.replaceWith(fresh);
+            fresh.querySelector(`[data-step="${name}${n}"]`)?.focus();
+          },
+        }, icon(kind === "locked" ? "lock" : shape), el("span", {}, words));
+      }));
+  };
+  box.append(row("levelAi", "AI comments", "robot", 5), row("levelPeople", "People's comments", "bubble", 3),
+    el("div", { className: "legend" }, el("span", { className: "self" }, "By itself"), el("span", { className: "asks" }, "Asks you"), el("span", {}, icon("lock"), "Never")));
+  return box;
 }
 
 function drawSettings() {
@@ -696,7 +926,8 @@ function drawSettings() {
     await command("settings", { patch: Object.fromEntries(Object.entries(inputs).map(([n, i]) => [n, i.type === "checkbox" ? i.checked : i.value.trim()])) });
     command("refresh").then(() => load()).catch(() => {});
   }, "Saved");
-  return [title("Settings"),
+  return [title("How far the agent goes"), drawDials(),
+    title("Settings"),
     field("GitHub host", "host"), field("AI program", "aiProgram"), field("AI model", "aiModel"), field("Folders with your repos", "repoRoots"),
     field("AI reviewer on PRs", "aiReviewer"), field("Update bot", "updateBot"), field("Repos to watch for it", "updateRepos"),
     field("What you care about", "guidance"), field("Token variable", "tokenVariable"), field("Desktop notifications", "desktopNotifications"), field("Pause rules", "rulesPaused"),
@@ -716,10 +947,38 @@ function drawSettings() {
 // ---- start -------------------------------------------------------------
 
 for (const [id, name, label] of [["board", "board", "Board"], ["rules", "flag", "Rules"], ["log", "clock", "Cleared"], ["settings", "gear", "Settings"]]) {
-  $("nav").append(iconButton(name, label, () => { view = id; if (state) draw(); }, { "data-view": id }));
+  $("nav").append(el("button", { role: "tab", "aria-controls": "main", "data-view": id, onclick: () => { view = id; if (state) draw(); } }, icon(name), el("span", {}, label)));
 }
-$("refresh").append(icon("refresh"));
-$("refresh").addEventListener("click", () => act(() => command("refresh")));
+$("nav").addEventListener("keydown", (event) => {
+  const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
+  const tabs = [...$("nav").children];
+  const at = tabs.indexOf(document.activeElement);
+  if (!step || at < 0) return;
+  const tab = tabs[(at + step + tabs.length) % tabs.length];
+  tab.click();
+  tab.focus();
+});
+$("refresh").append(icon("refresh"), el("span", { id: "next", "aria-hidden": "true" }));
+let busy = false;
+$("refresh").addEventListener("click", async () => {
+  busy = true;
+  tick();
+  await act(() => command("refresh"));
+  busy = false;
+  tick();
+});
+
+// Counts down to the next refresh.
+function tick() {
+  const every = state?.refreshEvery ?? 0;
+  const left = every ? Math.ceil((state.lastRefresh + every - Date.now()) / 1000) : null;
+  // A refresh takes a moment, and the page hears of it a little later.
+  const now = busy || (left !== null && left <= 0);
+  $("refresh").classList.toggle("turns", now);
+  $("next").textContent = now || left === null ? "" : `${left}s`;
+  $("refresh").title = left === null || now ? "Refresh" : `Refresh. By itself in ${left} seconds.`;
+}
+setInterval(tick, 1000);
 sheet.addEventListener("close", () => {
   // This event comes late: by then the next sheet may already be open.
   if (sheet.open) return;
@@ -743,7 +1002,7 @@ function fromAddress() {
   } catch {
     // Not one of our addresses.
   }
-  if (key && state) show("item", key);
+  if (key && state) show(...(key.startsWith("question ") ? ["question", key.slice(9)] : ["item", key]));
   if (location.hash) history.replaceState(null, "", location.pathname);
 }
 
