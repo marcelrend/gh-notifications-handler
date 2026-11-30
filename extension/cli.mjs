@@ -26,6 +26,7 @@ const HELP = `Usage: cli.mjs <command>
   start                         open the panel server in the background
   serve                         the same, in this terminal
   stop                          stop the panel server
+  restart                       stop and start
   list                          refresh and print the ranked inbox as JSON
   decide <key> <action> <why>   action: done, unsubscribe. why: ${Object.keys(REASONS).join(", ")}
   propose <key> <number> <action>   propose rule choice <number> of that item (see "choices" in list)
@@ -83,7 +84,12 @@ async function stop() {
     headers: { "x-inbox-secret": secret, "content-type": "application/json" },
     body: JSON.stringify({ name: "quit" }),
   });
-  console.log("Stopped.");
+  // The port must be free before a new one can start.
+  for (let i = 0; i < 40; i += 1) {
+    if (!(await running())) return console.log("Stopped.");
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+  throw new Error("The server did not stop.");
 }
 
 const print = (value) => console.log(JSON.stringify(value, null, 1));
@@ -96,6 +102,9 @@ async function main([command, ...args]) {
     case "start": return start();
     case "serve": return serve(engine);
     case "stop": return stop();
+    case "restart":
+      await stop();
+      return start();
     case "list":
       await engine.refresh();
       return print(await engine.forAi());

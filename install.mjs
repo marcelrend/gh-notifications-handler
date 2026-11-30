@@ -1,7 +1,8 @@
-// Copies the panel and its skills to your personal Copilot folder.
+// Copies the panel and its skills to your personal Copilot folder, and (re)starts the server.
 //   node install.mjs            panel in the integrated browser
 //   node install.mjs --canvas   also as a canvas, where your organization allows canvases
-import { cp, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { cp, mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,7 +19,7 @@ for (const name of await readdir(path.join(here, "skills"))) {
   await mkdir(target, { recursive: true });
   await writeFile(path.join(target, "SKILL.md"), text.replaceAll("__CLI__", () => `node "${cli}"`));
 }
-if (process.argv.includes("--canvas")) {
-  await cp(path.join(here, "extension"), path.join(home, "extensions", "github-inbox"), { recursive: true });
-}
-console.log(`Installed in ${home}.\nOpen the inbox: node "${cli}" start`);
+const canvas = path.join(home, "extensions", "github-inbox");
+if (process.argv.includes("--canvas") || (await stat(canvas).catch(() => null))) await cp(path.join(here, "extension"), canvas, { recursive: true });
+console.log(`Installed in ${home}.`);
+process.exitCode = spawnSync(process.execPath, [cli, "restart"], { stdio: "inherit" }).status ?? 1;

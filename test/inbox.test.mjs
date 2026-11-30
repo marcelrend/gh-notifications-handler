@@ -381,8 +381,11 @@ test("the panel server starts once, answers and stops", async (t) => {
   assert.match((await cli(home, "start")).stdout, /127\.0\.0\.1:4391/);
   assert.match((await cli(home, "start")).stdout, /127\.0\.0\.1:4391/);
   assert.equal((await fetch("http://127.0.0.1:4391/")).status, 200);
+  const secret = async () => /name="inbox-secret" content="([^"]+)"/.exec(await (await fetch("http://127.0.0.1:4391/")).text())[1];
+  const before = await secret();
+  assert.match((await cli(home, "restart")).stdout, /127\.0\.0\.1:4391/);
+  assert.notEqual(await secret(), before, "a new server");
   assert.match((await cli(home, "stop")).stdout, /Stopped/);
-  await new Promise((resolve) => setTimeout(resolve, 400));
   await assert.rejects(fetch("http://127.0.0.1:4391/"));
 });
 

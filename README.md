@@ -19,7 +19,7 @@ node install.mjs
 gh auth login --hostname github.example.com
 ```
 
-Run the `start` command the installer prints and open the link. Then fill in Settings:
+Open the link the installer prints. Then fill in Settings:
 
 | Setting | What |
 |---|---|
@@ -33,7 +33,7 @@ Run the `start` command the installer prints and open the link. Then fill in Set
 The token comes from the gh login and is never saved. If it lacks access to notifications:
 `gh auth refresh --hostname github.example.com --scopes notifications`.
 
-Updating: `git pull`, `node install.mjs`, then `stop` and `start`.
+Updating is one command: `node update.mjs`. It gets the newest version, installs it and restarts the server. An open page reloads itself.
 
 ## What AI prepares
 
@@ -150,6 +150,7 @@ The installer also adds skills for the Agents window: `/inbox-open`, `/inbox-swe
 ## Commands
 
 ```
+node update.mjs update and restart
 npm test        run the tests
 npm run demo    pretend data on port 4173
 node extension/cli.mjs
